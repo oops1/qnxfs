@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/oops1/qnxfs/efs"
+	qnxifs "github.com/oops1/qnxfs/ifs"
 )
 
 // AddItem — одна запись пакета добавления.
@@ -33,6 +34,8 @@ type AddResult struct {
 	Replaced, Skipped     int
 	Bytes                 int
 	Compacted             bool
+	Relocated             bool // IFS: dirent table moved
+	IFS                   bool
 	FreeBefore, FreeAfter int
 	First                 string // first new path
 }
@@ -89,16 +92,17 @@ func BadNames(items []AddItem) []string {
 
 // AddConflicts — существующие пути: заменимые и несовместимые.
 func (d *Document) AddConflicts(dir string, items []AddItem) (files, clash []string) {
-	if d.eed == nil {
+	ops, err := d.ops()
+	if err != nil {
 		return nil, nil
 	}
 	for _, it := range items {
 		p := joinEFS(dir, it.Rel)
-		e, ok := d.eed.Lookup(p)
+		k, ok := ops.stat(p)
 		switch {
 		case !ok:
-		case e.Kind == efs.KindDir && it.Kind == efs.KindDir:
-		case e.Kind == efs.KindFile && it.Kind == efs.KindFile:
+		case k == efs.KindDir && it.Kind == efs.KindDir:
+		case k == efs.KindFile && it.Kind == efs.KindFile:
 			files = append(files, p)
 		default:
 			clash = append(clash, p)
@@ -107,52 +111,45 @@ func (d *Document) AddConflicts(dir string, items []AddItem) (files, clash []str
 	return files, clash
 }
 
-// AddEFS добавляет пакет в каталог dir; всё или ничего.
-func (d *Document) AddEFS(dir string, items []AddItem, opt AddOptions, progress func(i, n int)) (res AddResult, err error) {
-	if d.eed == nil {
-		return res, Errf("err.efsLocked", d.eedErr)
+// AddEntries добавляет пакет в каталог dir; всё или ничего.
+func (d *Document) AddEntries(dir string, items []AddItem, opt AddOptions, progress func(i, n int)) (res AddResult, err error) {
+	ops, err := d.ops()
+	if err != nil {
+		return res, err
 	}
-	res.FreeBefore = d.efsFree
+	res.FreeBefore, res.IFS = d.efsFree, !d.IsEFS()
 	changed := false
-	err = d.eed.Batch(func() (ferr error) {
-		defer func() {
-			if r := recover(); r != nil {
-				ferr = Errf("err.editorPanic", r)
-			}
-		}()
-		return d.addItems(dir, items, opt, progress, &res, &changed)
+	err = ops.atomic(func() error {
+		return addAll(ops, dir, items, opt, progress, &res, &changed)
 	})
 	if err != nil {
-		return AddResult{FreeBefore: res.FreeBefore, FreeAfter: d.efsFree}, err
+		return AddResult{FreeBefore: res.FreeBefore, FreeAfter: d.efsFree, IFS: res.IFS}, err
 	}
 	if changed {
-		d.modified = true
-		d.container = d.eed.Bytes()
-		d.setEFSImage(d.eed.Image())
+		ops.done()
 	}
 	res.FreeAfter = d.efsFree
 	return res, nil
 }
 
-// addItems — тело пакета внутри Batch.
-func (d *Document) addItems(dir string, items []AddItem, opt AddOptions, progress func(i, n int), res *AddResult, changed *bool) error {
+// addAll — тело пакета внутри atomic.
+func addAll(ops entryOps, dir string, items []AddItem, opt AddOptions, progress func(i, n int), res *AddResult, changed *bool) error {
 	for i, it := range items {
 		if progress != nil {
 			progress(i, len(items))
 		}
 		p := joinEFS(dir, it.Rel)
-		at := &efs.NewAttrs{Mtime: it.Mtime, Ctime: it.Mtime}
-		var info efs.AddInfo
+		var info opInfo
 		var ierr error
-		if e, ok := d.eed.Lookup(p); ok {
+		if k, ok := ops.stat(p); ok {
 			switch {
-			case e.Kind == efs.KindDir && it.Kind == efs.KindDir:
+			case k == efs.KindDir && it.Kind == efs.KindDir:
 				continue
-			case e.Kind == efs.KindFile && it.Kind == efs.KindFile && opt.Skip:
+			case k == efs.KindFile && it.Kind == efs.KindFile && opt.Skip:
 				res.Skipped++
 				continue
-			case e.Kind == efs.KindFile && it.Kind == efs.KindFile && opt.Replace:
-				ri, rerr := d.eed.Replace(p, it.Data)
+			case k == efs.KindFile && it.Kind == efs.KindFile && opt.Replace:
+				ri, rerr := ops.replace(p, it.Data)
 				if rerr != nil {
 					return &AddError{p, rerr}
 				}
@@ -166,14 +163,13 @@ func (d *Document) addItems(dir string, items []AddItem, opt AddOptions, progres
 		}
 		switch it.Kind {
 		case efs.KindDir:
-			info, ierr = d.eed.Mkdir(p, at)
+			info, ierr = ops.mkdir(p, it.Mtime)
 			res.Dirs++
 		case efs.KindSymlink:
-			info, ierr = d.eed.AddSymlink(p, it.Target, at)
+			info, ierr = ops.symlink(p, it.Target, it.Mtime)
 			res.Links++
 		default:
-			at.Compress = opt.Compress
-			info, ierr = d.eed.AddFile(p, it.Data, at)
+			info, ierr = ops.addFile(p, it.Data, it.Mtime, opt.Compress)
 			res.Files++
 			res.Bytes += len(it.Data)
 		}
@@ -184,6 +180,7 @@ func (d *Document) addItems(dir string, items []AddItem, opt AddOptions, progres
 			res.First = p
 		}
 		res.Compacted = res.Compacted || info.Compacted
+		res.Relocated = res.Relocated || info.Relocated
 		*changed = true
 	}
 	return nil
@@ -251,19 +248,22 @@ func addErrText(err error) string {
 		item = Tf("add.failedItem", DisplayPath(ae.Item)) + "\n"
 	}
 	switch {
-	case errors.Is(err, efs.ErrExists):
+	case errors.Is(err, efs.ErrExists), errors.Is(err, qnxifs.ErrExists):
 		return item + T("add.exists1")
-	case errors.Is(err, efs.ErrBadName):
+	case errors.Is(err, efs.ErrBadName), errors.Is(err, qnxifs.ErrBadName):
 		return item + T("add.badName") + "\n" + err.Error()
-	case errors.Is(err, efs.ErrNotDir):
+	case errors.Is(err, efs.ErrNotDir), errors.Is(err, qnxifs.ErrNotDir):
 		return item + T("add.notDir")
 	}
-	return item + efsErrText(err)
+	return item + editErrText(err)
 }
 
 // fmtAddSummary — строка итога для статуса.
 func fmtAddSummary(r AddResult, skippedLocal int) string {
 	s := Tf("msg.added", r.Files, r.Dirs, FormatSize(r.Bytes), FormatSize(r.FreeBefore), FormatSize(r.FreeAfter))
+	if r.IFS {
+		s = Tf("msg.addedIFS", r.Files, r.Dirs, FormatSize(r.Bytes))
+	}
 	if r.Links > 0 {
 		s += ", " + Tf("msg.addedLinks", r.Links)
 	}
@@ -275,6 +275,9 @@ func fmtAddSummary(r AddResult, skippedLocal int) string {
 	}
 	if r.Compacted {
 		s += ", " + T("msg.addedCompact")
+	}
+	if r.Relocated {
+		s += " " + T("msg.addedRelocated")
 	}
 	return s
 }

@@ -9,20 +9,8 @@ import (
 	"github.com/oops1/headless-gui/v4/widget"
 	tv "github.com/oops1/headless-gui/v4/widget/treeview"
 	"github.com/oops1/qnxfs/efs"
+	qnxifs "github.com/oops1/qnxfs/ifs"
 )
-
-// MoveEFS переносит или переименовывает n в newPath.
-func (d *Document) MoveEFS(n *Node, newPath string) (info efs.MoveInfo, err error) {
-	p, err := d.efsPath(n)
-	if err != nil {
-		return info, err
-	}
-	err = d.efsEdit(func(ed *efs.Editor) error {
-		info, err = ed.Move(p, newPath)
-		return err
-	})
-	return info, err
-}
 
 // parentPath — каталог пути ("" — корень).
 func parentPath(p string) string {
@@ -192,24 +180,32 @@ func (a *App) movePicker(n *Node) {
 
 // doMove выполняет перенос и обновляет вид.
 func (a *App) doMove(n *Node, newPath string, isMove bool) {
-	if !a.efsWarned {
-		a.confirmEFS("", func() { a.doMove(n, newPath, isMove) })
-		return
-	}
 	old := n.Path
 	if strings.Trim(newPath, "/") == old {
 		a.setMsg(T("mv.same"))
 		return
 	}
-	info, err := a.doc.MoveEFS(n, newPath)
+	if a.isEFS() && !a.efsWarned {
+		a.confirmEFS("", func() { a.doMove(n, newPath, isMove) })
+		return
+	}
+	if !a.isEFS() && !a.moveChecked {
+		a.confirmIFSMove(old, func() {
+			a.moveChecked = true
+			defer func() { a.moveChecked = false }()
+			a.doMove(n, newPath, isMove)
+		})
+		return
+	}
+	info, err := a.doc.MoveEntry(n, newPath)
 	if err != nil {
-		a.log.Error("перенос EFS", "from", old, "to", newPath, "err", err)
+		a.log.Error("перенос", "from", old, "to", newPath, "err", err)
 		text := moveErrText(err, newPath)
 		a.setMsg(strings.SplitN(text, "\n", 2)[0])
 		a.mb.ShowWarning(T("mv.title"), text+"\n"+T("efs.unchanged"))
 		return
 	}
-	a.log.Info("перенос EFS", "from", old, "to", newPath, "compacted", info.Compacted, "units", info.UnitsTouched)
+	a.log.Info("перенос", "from", old, "to", newPath, "compacted", info.Compacted)
 	a.afterMove(old, strings.Trim(newPath, "/"))
 	msg := Tf("msg.moved", DisplayPath(old), DisplayPath(newPath))
 	if info.Compacted {
@@ -220,16 +216,57 @@ func (a *App) doMove(n *Node, newPath string, isMove bool) {
 
 func moveErrText(err error, dst string) string {
 	switch {
-	case errors.Is(err, efs.ErrExists):
+	case errors.Is(err, efs.ErrExists), errors.Is(err, qnxifs.ErrExists):
 		return Tf("mv.exists", DisplayPath(dst))
-	case errors.Is(err, efs.ErrInvalidMove):
+	case errors.Is(err, efs.ErrInvalidMove), errors.Is(err, qnxifs.ErrInvalidMove):
 		return T("mv.invalid")
-	case errors.Is(err, efs.ErrBadName):
+	case errors.Is(err, efs.ErrBadName), errors.Is(err, qnxifs.ErrBadName):
 		return T("add.badName") + "\n" + err.Error()
-	case errors.Is(err, efs.ErrNotDir):
+	case errors.Is(err, efs.ErrNotDir), errors.Is(err, qnxifs.ErrNotDir):
 		return T("add.notDir")
 	}
-	return efsErrText(err)
+	return editErrText(err)
+}
+
+// editErrText — понятный текст ошибки правки любого формата.
+func editErrText(err error) string {
+	var ns *IFSNoSpace
+	switch {
+	case errors.As(err, &ns):
+		return ns.Error()
+	case errors.Is(err, qnxifs.ErrNoSpace):
+		return T("nospace.title") + "\n" + err.Error()
+	case errors.Is(err, qnxifs.ErrTooLarge):
+		return Errf("err.tooLarge", err).Error()
+	}
+	if t := efsErrText(err); t != Tf("err.efsGeneric", err.Error()) {
+		return t
+	}
+	return Tf("err.editGeneric", err.Error())
+}
+
+// confirmIFSMove: разовое предупреждение и строки сценария.
+func (a *App) confirmIFSMove(old string, next func()) {
+	var parts []string
+	if !a.ifsMoveWarned {
+		parts = append(parts, T("ifs.moveNote"))
+	}
+	if lines, total := a.doc.ScriptMentions(old); total > 0 {
+		parts = append(parts, Tf("ifs.scriptHits", DisplayPath(old), total)+"\n"+listHead(lines, 5))
+		if total > len(lines) {
+			parts[len(parts)-1] += "\n" + Tf("list.more", total-len(lines))
+		}
+	}
+	if len(parts) == 0 {
+		next()
+		return
+	}
+	a.mb.ShowSeverity(T("ifs.moveTitle"), strings.Join(parts, "\n\n")+"\n\n"+T("efs.proceed"), widget.SeverityWarning, widget.MBYesNo, func(r widget.MessageBoxResult) {
+		if r == widget.MBResultYes {
+			a.ifsMoveWarned = true
+			next()
+		}
+	})
 }
 
 // afterMove: пути текущего каталога и дерева сдвигаются.

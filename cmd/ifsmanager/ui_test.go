@@ -96,13 +96,13 @@ func TestAppOpenEditSave(t *testing.T) {
 	if a.cur == nil || a.cur.Path != "etc" {
 		t.Error("каталог не сохранился после записи")
 	}
-	// сброс файла на дерево открывает его
+	// сброс файла вне списка и дерева открывает его
 	other := filepath.Join(dir, "other.ifs")
 	if err := os.WriteFile(other, DemoImage(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tb := a.tree.Bounds()
-	eng.SendFilesDropped(tb.Min.X+40, tb.Max.Y-40, []string{other})
+	sb := a.msgLbl.Bounds()
+	eng.SendFilesDropped(sb.Min.X+40, (sb.Min.Y+sb.Max.Y)/2, []string{other})
 	eng.Flush()
 	if a.doc.Path != other {
 		t.Fatalf("сброс файла не открыл образ: %q", a.doc.Path)

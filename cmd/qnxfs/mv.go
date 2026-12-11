@@ -19,6 +19,12 @@ func cmdMv(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return usageError("expected IMAGE SRC DST")
 	}
 	image, src, dst := flags.Arg(0), strings.Trim(flags.Arg(1), "/"), strings.Trim(flags.Arg(2), "/")
+	if ied, ok, err := loadIFS(image, sel); err != nil || ok {
+		if err != nil {
+			return err
+		}
+		return mvIFS(ied, image, src, dst, &o, stdout, stderr)
+	}
 	ed, err := editEFS(image, "mv", sel)
 	if err != nil {
 		return err
