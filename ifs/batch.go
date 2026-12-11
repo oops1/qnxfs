@@ -118,7 +118,7 @@ func (ed *Editor) fitErr() error {
 		return err
 	}
 	g := n - ed.startup.StoredSize
-	return fmt.Errorf("%w: need %d bytes, %d available", ErrNoSpace, g, s+g)
+	return &NoSpaceError{Need: g, Available: s + g}
 }
 
 // verify checks the final image against the batch model.

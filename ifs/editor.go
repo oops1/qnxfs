@@ -630,7 +630,7 @@ func (ed *Editor) suffix(g int) ([]byte, error) {
 	fill, pad := fillRun(s)
 	switch {
 	case g > pad:
-		return nil, fmt.Errorf("%w: need %d bytes, %d available", ErrNoSpace, g, pad)
+		return nil, &NoSpaceError{Need: g, Available: pad}
 	case g >= 0:
 		return s[g:], nil
 	}
@@ -707,3 +707,16 @@ func compressRegion(region []byte, c Compress, gz bool) ([]byte, error) {
 	}
 	return nil, &UnknownCompressionError{Flags: uint8(c) << 2}
 }
+
+// NoSpaceError carries the numbers of an ErrNoSpace failure.
+type NoSpaceError struct {
+	Need      int // bytes the image grew by
+	Available int // padding before the following data
+}
+
+func (e *NoSpaceError) Error() string {
+	return fmt.Sprintf("%v: need %d bytes, %d available", ErrNoSpace, e.Need, e.Available)
+}
+
+// Unwrap makes errors.Is(err, ErrNoSpace) true.
+func (e *NoSpaceError) Unwrap() error { return ErrNoSpace }
