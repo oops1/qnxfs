@@ -27,7 +27,8 @@ const usage = `usage:
   qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
   qnxfs [-format F] [-image N] add     [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-elf E] [-r] IMAGE DEST LOCAL
   qnxfs [-format F] [-image N] mkdir   [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
-  qnxfs [-format F] [-image N] mv      [-image N] [-o OUT] [-no-backup] IMAGE SRC DST
+  qnxfs [-format F] [-image N] mv      [-image N] [-o OUT] [-no-backup] [-script] [-text] [-n] IMAGE SRC DST
+  qnxfs             [-image N] script  [-image N] IMAGE
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
 filesystems are detected by content, anything else is read as IFS).
@@ -45,8 +46,10 @@ local modification time; -z (EFS only) stores files UCL-compressed;
 owner; mkdir -p creates missing parents. mv renames or moves an entry
 with its subtree; a DST that is a directory receives SRC under its own
 name, like mv. In IFS images new data is appended, the dirent table
-grows in place or moves to the image end and boot scripts are not
-updated. -elf (IFS add and replace) handles ELF programs and libraries:
+grows in place or moves to the image end. IFS mv warns about paths
+naming SRC in the boot script and in text scripts; -script and -text
+rewrite them in the same atomic edit, -n only lists them. script (IFS
+only) prints the compiled boot script like a build file. -elf (IFS add and replace) handles ELF programs and libraries:
 raw (default) stores them as given; process prepares them like mkifs
 (sections stripped, placed and addressed to run in place) or fails;
 auto processes ELF files of the image's machine and stores the rest raw.
@@ -121,7 +124,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cmds := map[string]func([]string, *imageFlag, io.Writer, io.Writer) error{
 		"info": cmdInfo, "ls": cmdLs, "cat": cmdCat, "extract": cmdExtract,
 		"rm": cmdRm, "replace": cmdReplace, "compact": cmdCompact, "mark": cmdMark,
-		"add": cmdAdd, "mkdir": cmdMkdir, "mv": cmdMv,
+		"add": cmdAdd, "mkdir": cmdMkdir, "mv": cmdMv, "script": cmdScript,
 	}
 	fn, ok := cmds[args[0]]
 	if !ok {

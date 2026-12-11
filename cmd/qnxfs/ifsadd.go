@@ -207,19 +207,37 @@ func mkdirIFS(ed *editSession, image, dest string, parents bool, a *attrFlags, o
 	return ed.finish(image, o, stdout)
 }
 
-func mvIFS(ed *editSession, image, src, dst string, o *outputFlags, stdout, stderr io.Writer) error {
+func mvIFS(ed *editSession, image, src, dst string, ro qnxifs.RenameOptions, o *outputFlags, stdout, stderr io.Writer) error {
 	src, dst = strings.Trim(src, "/"), strings.Trim(dst, "/")
 	if dst != src && ifsIsDir(ed, dst) {
 		dst = strings.TrimPrefix(dst+"/"+path.Base(src), "/")
 	}
-	if err := ed.Move(src, dst); err != nil {
+	var found []qnxifs.PathRef
+	if ro == (qnxifs.RenameOptions{}) {
+		found = ed.FindPathRefs(src)
+	}
+	if ro.DryRun {
+		ro.UpdateTextFiles = true
+	}
+	refs, err := ed.MoveEx(src, dst, ro)
+	if err != nil {
 		return fmt.Errorf("%w; nothing written", pathHint(err, src))
+	}
+	if ro.DryRun {
+		fmt.Fprintf(stdout, "would move /%s -> /%s; %d path references\n", src, dst, len(refs))
+		printRefs(stdout, refs, 0)
+		return nil
 	}
 	if !ed.Dirty() {
 		fmt.Fprintf(stdout, "/%s is already there; nothing written\n", src)
 		return nil
 	}
 	fmt.Fprintf(stdout, "moved /%s -> /%s\n", src, dst)
-	fmt.Fprint(stderr, "note: boot scripts that name the old path are not updated\n")
+	if ro.UpdateScript || ro.UpdateTextFiles {
+		printRefs(stdout, refs, 0)
+	} else if len(found) > 0 {
+		fmt.Fprintf(stderr, "warning: %d path references to /%s were not updated (use -script, -text; -n lists them):\n", len(found), src)
+		printRefs(stderr, found, 5)
+	}
 	return ed.finish(image, o, stdout)
 }
