@@ -190,18 +190,15 @@ func TestMoveDisabled(t *testing.T) {
 	}
 }
 
-// Перенос в пустой каталог: успех или чистый отказ.
+// Перенос в пустой каталог.
 func TestEFSMoveIntoEmptyDir(t *testing.T) {
 	d := openDemoEFS(t)
 	want := snapshot(t, d)
-	snap := d.eed.Bytes()
-	_, err := d.MoveEFS(d.Tree.Find("etc/hosts"), "tmp/hosts")
-	if err != nil {
-		t.Logf("библиотека отказала: %v", err)
-		if !bytes.Equal(d.eed.Bytes(), snap) || d.Dirty() {
-			t.Error("отказ изменил образ")
-		}
-		return
+	if _, err := d.MoveEFS(d.Tree.Find("etc/hosts"), "tmp/hosts"); err != nil {
+		t.Fatal(err)
+	}
+	if !d.Dirty() || d.efsCheck != nil {
+		t.Fatalf("dirty=%v check=%v", d.Dirty(), d.efsCheck)
 	}
 	sameAs(t, moved(want, "etc/hosts", "tmp/hosts"), d)
 }

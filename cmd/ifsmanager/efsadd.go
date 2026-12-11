@@ -112,21 +112,30 @@ func (d *Document) AddEFS(dir string, items []AddItem, opt AddOptions, progress 
 	if d.eed == nil {
 		return res, Errf("err.efsLocked", d.eedErr)
 	}
-	snap := d.eed.Bytes()
 	res.FreeBefore = d.efsFree
-	defer func() {
-		if r := recover(); r != nil {
-			err = Errf("err.editorPanic", r)
-		}
-		if err != nil {
-			if ed, oerr := efs.OpenEditor(snap); oerr == nil {
-				d.eed = ed
-			}
-			d.setEFSImage(d.eed.Image())
-			res = AddResult{FreeBefore: res.FreeBefore, FreeAfter: d.efsFree}
-		}
-	}()
 	changed := false
+	err = d.eed.Batch(func() (ferr error) {
+		defer func() {
+			if r := recover(); r != nil {
+				ferr = Errf("err.editorPanic", r)
+			}
+		}()
+		return d.addItems(dir, items, opt, progress, &res, &changed)
+	})
+	if err != nil {
+		return AddResult{FreeBefore: res.FreeBefore, FreeAfter: d.efsFree}, err
+	}
+	if changed {
+		d.modified = true
+		d.container = d.eed.Bytes()
+		d.setEFSImage(d.eed.Image())
+	}
+	res.FreeAfter = d.efsFree
+	return res, nil
+}
+
+// addItems — тело пакета внутри Batch.
+func (d *Document) addItems(dir string, items []AddItem, opt AddOptions, progress func(i, n int), res *AddResult, changed *bool) error {
 	for i, it := range items {
 		if progress != nil {
 			progress(i, len(items))
@@ -145,15 +154,15 @@ func (d *Document) AddEFS(dir string, items []AddItem, opt AddOptions, progress 
 			case e.Kind == efs.KindFile && it.Kind == efs.KindFile && opt.Replace:
 				ri, rerr := d.eed.Replace(p, it.Data)
 				if rerr != nil {
-					return res, &AddError{p, rerr}
+					return &AddError{p, rerr}
 				}
 				res.Replaced++
 				res.Bytes += len(it.Data)
 				res.Compacted = res.Compacted || ri.Compacted
-				changed = true
+				*changed = true
 				continue
 			}
-			return res, &AddError{p, efs.ErrExists}
+			return &AddError{p, efs.ErrExists}
 		}
 		switch it.Kind {
 		case efs.KindDir:
@@ -169,21 +178,15 @@ func (d *Document) AddEFS(dir string, items []AddItem, opt AddOptions, progress 
 			res.Bytes += len(it.Data)
 		}
 		if ierr != nil {
-			return res, &AddError{p, ierr}
+			return &AddError{p, ierr}
 		}
 		if res.First == "" {
 			res.First = p
 		}
 		res.Compacted = res.Compacted || info.Compacted
-		changed = true
+		*changed = true
 	}
-	if changed {
-		d.modified = true
-		d.container = d.eed.Bytes()
-		d.setEFSImage(d.eed.Image())
-	}
-	res.FreeAfter = d.efsFree
-	return res, nil
+	return nil
 }
 
 // fileTime — время файла в секундах QNX.

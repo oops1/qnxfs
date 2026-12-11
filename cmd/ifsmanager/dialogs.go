@@ -178,9 +178,17 @@ func (a *App) cmdProperties() {
 			if i == d.Active {
 				mark = T("p.current")
 			}
-			add(Tf("p.imageN", i+1)+mark, Tf("p.imageLine",
+			line := Tf("p.imageLine",
 				FormatHex(l.Offset), FormatHex(l.End), strings.ToUpper(l.Startup.Compress.String()),
-				FormatSize(l.End-l.Offset), FormatSize(d.PaddingAfter(i))))
+				FormatSize(l.End-l.Offset), FormatSize(d.PaddingAfter(i)))
+			im := qnxifs.Mark(l.Startup.MarkRaw)
+			if i == d.Active {
+				im, _ = d.Mark()
+			}
+			if im != 0 {
+				line += ", " + Tf("st.mark", markShort(im))
+			}
+			add(Tf("p.imageN", i+1)+mark, line)
 		}
 	}
 	if ed := a.doc.ed; ed != nil && img.Startup != nil {
@@ -221,6 +229,10 @@ func (a *App) cmdProperties() {
 		add(T("p.present"), T("p.noStartup"))
 	} else {
 		add(T("p.offset"), FormatHex(img.StartupOffset))
+		m, _ := a.doc.Mark()
+		for _, r := range markProps(s, m) {
+			add(r[0], r[1])
+		}
 		add(T("p.machine"), s.Machine)
 		add(T("p.endian"), s.Endian.String()+"-endian")
 		add(T("p.comp"), s.Compress.String())
@@ -265,6 +277,7 @@ func (a *App) cmdProperties() {
 
 // showProps — диалог «параметр — значение».
 func (a *App) showProps(title string, rows []any) {
+	a.propRows = rows
 	g := widget.NewDataGridWidget()
 	g.Grid.IsReadOnly = true
 	g.Grid.CanUserSortColumns = false

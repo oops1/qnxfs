@@ -249,6 +249,42 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 			)
 		}
 	}
+	if a.markWhyNot() == "" {
+		type step = struct {
+			name string
+			do   func() error
+		}
+		marks := []step{
+			{"12-mark-dialog.png", func() error {
+				closeModal()
+				if a.doc.MultiImage() && a.doc.Active != 0 {
+					a.switchImage(0)
+					closeModal()
+				}
+				a.markDlg = nil
+				a.cmdMark()
+				if f := a.markDlg; f != nil {
+					f.kind.SetSelected(2)
+					f.fromKind(2)
+					f.ver.SetText("26")
+					f.fromVersion("26")
+				}
+				return nil
+			}},
+			{"13-mark-chip.png", func() error {
+				closeModal()
+				if f := a.markDlg; f != nil {
+					a.applyMark(f.next)
+				}
+				return nil
+			}},
+			{"14-mark-props.png", func() error {
+				a.cmdProperties()
+				return nil
+			}},
+		}
+		steps = append(steps[:11], append(marks, steps[11:]...)...)
+	}
 	if a.isEFS() {
 		type step = struct {
 			name string

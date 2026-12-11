@@ -80,6 +80,8 @@ type App struct {
 	cur       *Node
 	treeItems map[string]*tv.TreeViewItem
 	movePick  *movePick // open move dialog, for tests
+	markDlg   *markForm // open mark dialog, for tests
+	propRows  []any     // last properties shown, for tests
 	sortKey   string
 	sortDesc  bool
 	busy      bool
@@ -658,6 +660,9 @@ func (a *App) statusInfo() string {
 	}
 	if img.Startup != nil {
 		parts = append(parts, Tf("st.startupSum", checksumText(img.StartupChecksum())))
+	}
+	if m := a.markChip(); m != "" {
+		parts = append(parts, m)
 	}
 	if a.doc.ReadOnly != nil {
 		parts = append(parts, T("st.readOnly"))
