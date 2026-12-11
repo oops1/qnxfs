@@ -149,6 +149,7 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	a.addTool("extractall", "tb.extractAll", "tip.extractAll", a.cmdExtractAll, 1, false)
 	sep()
 	a.addTool("replace", "tb.replace", "tip.replace", a.cmdReplace, 0, true)
+	a.addTool("add", "tb.add", "tip.add", a.cmdAddFiles, 2, true)
 	a.addTool("delete", "tb.delete", "tip.delete", a.cmdDelete, 2, true)
 	tb.AddStretch()
 	a.addTool("imgprops", "tb.props", "tip.props", a.cmdProperties, 2, false)
@@ -199,14 +200,19 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	a.tree.Tree.OnCollapsed = func(tv.CollapsedEvent) { a.refreshTreeIcons() }
 	a.tree.NodeContextMenu = func(it *tv.TreeViewItem) []widget.MenuItem {
 		n, ok := it.Tag.(*Node)
-		if !ok || n.Parent == nil {
+		if !ok {
 			return nil
 		}
-		return []widget.MenuItem{
-			{Text: T("cmd.entryProps"), Icon: a.menuIcon("props"), OnClick: func() { a.entryProperties(n) }},
-			{Separator: true},
-			{Text: T("cmd.deleteDir"), Icon: a.menuIcon("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: func() { a.deleteNode(n) }},
+		items := a.addMenuItems(n)
+		if n.Parent == nil {
+			return items
 		}
+		return append(items,
+			widget.MenuItem{Separator: true},
+			widget.MenuItem{Text: T("cmd.entryProps"), Icon: a.menuIcon("props"), OnClick: func() { a.entryProperties(n) }},
+			widget.MenuItem{Separator: true},
+			widget.MenuItem{Text: T("cmd.deleteDir"), Icon: a.menuIcon("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: func() { a.deleteNode(n) }},
+		)
 	}
 
 	// список записей
@@ -301,6 +307,8 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 		{Key: widget.KeyR, Mods: widget.ModCtrl, Command: cmd(a.cmdReplace)},
 		{Key: widget.KeyI, Mods: widget.ModCtrl, Command: cmd(a.cmdProperties)},
 		{Key: widget.KeyDelete, Command: cmd(a.cmdDelete)},
+		{Key: widget.KeyInsert, Command: cmd(a.cmdAddFiles)},
+		{Key: widget.KeyF7, Command: cmd(a.cmdNewFolder)},
 		{Key: widget.KeyBackspace, Command: cmd(a.goUp)},
 		{Key: widget.KeyEnter, Mods: widget.ModAlt, Command: cmd(a.cmdEntryProperties)},
 	}
@@ -391,6 +399,9 @@ func (a *App) isEFS() bool { return a.doc != nil && a.doc.IsEFS() }
 // allowed — доступна ли правка cmd (save, saveas, replace, delete).
 // У EFS: замена при наличии редактора, сохранение после правки.
 func (a *App) allowed(cmd string) bool {
+	if cmd == "add" {
+		return a.doc != nil && a.addWhyNot() == ""
+	}
 	if !a.isEFS() {
 		return true
 	}
@@ -461,6 +472,11 @@ func (a *App) buildMenus() {
 	edit := widget.MenuBarItem{Text: T("menu.edit"), Items: []widget.MenuItem{
 		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: !a.allowed("replace"), OnClick: a.cmdReplace},
 		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: a.cmdDelete},
+		{Separator: true},
+		{Text: a.addLabel("cmd.addFiles"), Icon: ic("add"), Shortcut: "Ins", Disabled: !a.allowed("add"), OnClick: a.cmdAddFiles},
+		{Text: a.addLabel("cmd.addFolder"), Disabled: !a.allowed("add"), OnClick: a.cmdAddFolder},
+		{Text: a.addLabel("cmd.newFolder"), Shortcut: "F7", Disabled: !a.allowed("add"), OnClick: a.cmdNewFolder},
+		{Text: a.addLabel("cmd.newLink"), Disabled: !a.allowed("add"), OnClick: a.cmdNewLink},
 		{Separator: true},
 		{Text: T("cmd.entryProps"), Icon: ic("props"), Shortcut: "Alt+Enter", OnClick: a.cmdEntryProperties},
 	}}
@@ -915,7 +931,28 @@ func (a *App) rowMenu(item any, _ int) []widget.MenuItem {
 		{Separator: true},
 		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: a.cmdDelete},
 		{Separator: true},
+		{Text: T("cmd.addHere"), SubItems: a.addMenuItems(rowDir(a, n))},
+		{Separator: true},
 		{Text: T("cmd.entryProps"), Icon: ic("props"), Shortcut: "Alt+Enter", OnClick: func() { a.entryProperties(n) }},
+	}
+}
+
+// rowDir — каталог строки или текущий.
+func rowDir(a *App, n *Node) *Node {
+	if n.IsDir() {
+		return n
+	}
+	return a.addTarget()
+}
+
+// addMenuItems — команды добавления в каталог dir.
+func (a *App) addMenuItems(dir *Node) []widget.MenuItem {
+	off := !a.allowed("add")
+	ic := a.menuIcon
+	return []widget.MenuItem{
+		{Text: T("cmd.addFiles"), Icon: ic("add"), Shortcut: "Ins", Disabled: off, OnClick: func() { a.addFilesTo(dir) }},
+		{Text: T("cmd.addFolder"), Disabled: off, OnClick: func() { a.addFolderTo(dir) }},
+		{Text: T("cmd.newFolder"), Shortcut: "F7", Disabled: off, OnClick: func() { a.newFolderIn(dir) }},
 	}
 }
 
@@ -1418,6 +1455,35 @@ func (a *App) onDrop(x, y int, paths []string) {
 			}
 		}
 	}
+	if dir := a.dropDir(x, y); dir != nil {
+		a.addLocal(dir, paths)
+		return
+	}
 	path := paths[0]
 	a.askSave(func() { a.openPath(path) })
+}
+
+// dropDir — каталог EFS под точкой сброса; nil — не добавление.
+func (a *App) dropDir(x, y int) *Node {
+	if !a.isEFS() {
+		return nil
+	}
+	pt := image.Pt(x, y)
+	switch {
+	case pt.In(a.grid.Bounds()):
+		if row := a.grid.Grid.RowIndexAtY(y); row >= 0 {
+			if r, ok := a.grid.Grid.ItemAtRow(row).(*Row); ok && !r.up && r.node.IsDir() {
+				return r.node
+			}
+		}
+		return a.addTarget()
+	case pt.In(a.tree.Bounds()):
+		if it := a.tree.Tree.ItemAtY(y); it != nil {
+			if n, ok := it.Tag.(*Node); ok {
+				return n
+			}
+		}
+		return a.addTarget()
+	}
+	return nil
 }

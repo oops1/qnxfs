@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/oops1/qnxfs/efs"
 	"image"
 	"image/png"
 	"log/slog"
@@ -290,7 +291,37 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 					a.doCompact()
 				}
 				return nil
-			}}}
+			}},
+			{"8f-efs-added.png", func() error {
+				closeModal()
+				a.efsWarned = true
+				dir := a.doc.Tree.Find("etc")
+				if dir == nil {
+					return nil
+				}
+				a.showDir(dir, "")
+				a.addItems(dir, []AddItem{
+					{Rel: "conf.d", Kind: efs.KindDir},
+					{Rel: "conf.d/net.conf", Kind: efs.KindFile, Data: []byte("ip=10.0.0.2\n")},
+					{Rel: "conf.d/log.conf", Kind: efs.KindFile, Data: []byte("level=info\n")},
+					{Rel: "banner", Kind: efs.KindFile, Data: []byte("Добро пожаловать\n")},
+				}, AddOptions{}, 1)
+				return nil
+			}},
+			{"8g-efs-mkdir.png", func() error {
+				closeModal()
+				a.cmdNewFolder()
+				return nil
+			}},
+			{"8h-efs-exists.png", func() error {
+				closeModal()
+				items := []AddItem{{Rel: "hosts", Kind: efs.KindFile}, {Rel: "motd", Kind: efs.KindFile}, {Rel: "banner", Kind: efs.KindFile}}
+				if files, _ := a.doc.AddConflicts("etc", items); len(files) > 0 {
+					a.askExists(files, func(AddOptions) {})
+				}
+				return nil
+			}},
+		}
 		steps = append(steps[:8], append(extra, steps[8:]...)...)
 	}
 	for _, s := range steps {
