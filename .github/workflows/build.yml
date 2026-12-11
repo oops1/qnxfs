@@ -1,0 +1,60 @@
+name: Build
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: Version label used in file names
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ inputs.version || format('dev-{0}', github.sha) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: cmd/ifsmanager/go.sum
+      - name: Short version
+        shell: bash
+        run: |
+          case "$VERSION" in dev-*) echo "VERSION=${VERSION:0:11}" >> "$GITHUB_ENV";; esac
+          mkdir dist
+      - name: Build qnxfs CLI
+        shell: bash
+        run: |
+          for t in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${t%/*}; arch=${t#*/}; ext=""
+            [ "$os" = windows ] && ext=".exe"
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+              -o "dist/qnxfs-${VERSION}-${os}-${arch}${ext}" ./cmd/qnxfs
+          done
+      - name: Build IFS Manager (Windows)
+        shell: pwsh
+        working-directory: cmd/ifsmanager
+        run: ./build.ps1 -Out "../../dist/ifsmanager-$env:VERSION-windows-amd64.exe"
+      - name: Build IFS Manager (Linux)
+        shell: bash
+        working-directory: cmd/ifsmanager
+        run: |
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+            -o "../../dist/ifsmanager-${VERSION}-linux-amd64" .
+      - name: Checksums
+        shell: bash
+        run: cd dist && sha256sum * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qnxfs-${{ env.VERSION }}
+          path: dist/
+          if-no-files-found: error

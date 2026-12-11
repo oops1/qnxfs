@@ -3,12 +3,13 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,27 +18,25 @@ jobs:
           go-version: stable
           cache-dependency-path: cmd/ifsmanager/go.sum
       - run: go test ./...
-      - name: Build CLI
-        shell: bash
-        run: |
-          mkdir dist
-          for t in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            os=${t%/*}; arch=${t#*/}; ext=""
-            [ "$os" = windows ] && ext=".exe"
-            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-              -o "dist/qnxfs-${GITHUB_REF_NAME}-${os}-${arch}${ext}" ./cmd/qnxfs
-          done
-      - name: Build IFS Manager
-        shell: pwsh
-        run: |
-          cd cmd/ifsmanager
-          go test ./...
-          ./build.ps1 -Out "../../dist/ifsmanager-$env:GITHUB_REF_NAME-windows-amd64.exe"
-      - name: Checksums
-        shell: bash
-        run: cd dist && sha256sum * > SHA256SUMS
+      - run: go test ./...
+        working-directory: cmd/ifsmanager
+
+  build:
+    needs: test
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: qnxfs-${{ github.ref_name }}
+          path: dist
       - name: Publish
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
