@@ -81,11 +81,15 @@ type App struct {
 	treeItems map[string]*tv.TreeViewItem
 	movePick  *movePick // open move dialog, for tests
 	markDlg   *markForm // open mark dialog, for tests
-	propRows  []any     // last properties shown, for tests
-	sortKey   string
-	sortDesc  bool
-	busy      bool
-	async     bool // фоновые операции через горутины
+
+	ifsElfWarned  bool  // IFS: program note shown
+	ifsMoveWarned bool  // IFS: path note shown
+	moveChecked   bool  // IFS move confirmed, run it
+	propRows      []any // last properties shown, for tests
+	sortKey       string
+	sortDesc      bool
+	busy          bool
+	async         bool // фоновые операции через горутины
 
 	menu       *widget.MenuBar
 	tb         *widget.ToolBar
@@ -1480,9 +1484,9 @@ func (a *App) onDrop(x, y int, paths []string) {
 	a.askSave(func() { a.openPath(path) })
 }
 
-// dropDir — каталог EFS под точкой сброса; nil — не добавление.
+// dropDir — каталог под точкой сброса; nil — не добавление.
 func (a *App) dropDir(x, y int) *Node {
-	if !a.isEFS() {
+	if a.doc == nil || a.addWhyNot() != "" {
 		return nil
 	}
 	pt := image.Pt(x, y)

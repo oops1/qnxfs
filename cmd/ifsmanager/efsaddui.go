@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"image"
 	"path/filepath"
@@ -9,14 +10,22 @@ import (
 
 	"github.com/oops1/headless-gui/v4/widget"
 	"github.com/oops1/qnxfs/efs"
+	qnxifs "github.com/oops1/qnxfs/ifs"
 )
+
+// hasELF — в пакете есть программа (ELF).
+func hasELF(items []AddItem) bool {
+	for _, it := range items {
+		if it.Kind == efs.KindFile && bytes.HasPrefix(it.Data, []byte("\x7fELF")) {
+			return true
+		}
+	}
+	return false
+}
 
 // addWhyNot — почему добавление недоступно; "" — можно.
 func (a *App) addWhyNot() string {
-	switch {
-	case !a.isEFS():
-		return T("add.onlyEFS")
-	case !a.doc.Editable():
+	if !a.doc.Editable() {
 		return T("efs.compactRO")
 	}
 	return ""
@@ -139,7 +148,7 @@ func (a *App) addLocal(dir *Node, paths []string) {
 		return
 	}
 	d := a.doc
-	if need := batchBytes(items); need > d.efsFree+d.efsReclaim {
+	if need := batchBytes(items); d.IsEFS() && need > d.efsFree+d.efsReclaim {
 		a.setMsg(T("efs.noSpaceTitle"))
 		a.mb.ShowWarning(T("efs.noSpaceTitle"), Tf("add.noSpace", FormatSize(need), FormatSize(d.efsFree), FormatSize(d.efsReclaim))+"\n"+T("efs.unchanged"))
 		return
@@ -197,18 +206,26 @@ func (a *App) confirmAdd(dir *Node, items []AddItem, opt AddOptions, skipped int
 	if skipped > 0 {
 		lines = append(lines, Tf("add.skippedLocal", skipped))
 	}
-	if !a.efsWarned {
+	elf := !a.isEFS() && !a.ifsElfWarned && hasELF(items)
+	switch {
+	case a.isEFS() && !a.efsWarned:
 		lines = append(lines, "", T("efs.caution"))
+	case elf:
+		lines = append(lines, "", T("ifs.elfNote"))
 	}
 	var check *widget.CheckBox
-	if a.doc.efsStats.Compressed > 0 && files > 0 {
+	if a.isEFS() && a.doc.efsStats.Compressed > 0 && files > 0 {
 		check = widget.NewCheckBox(T("add.compress"))
 	}
 	a.askButtons(T("add.title"), strings.Join(lines, "\n"), check, []string{T("add.ok"), T("dlg.cancel")}, func(i int, compress bool) {
 		if i != 0 {
 			return
 		}
-		a.efsWarned = true
+		if a.isEFS() {
+			a.efsWarned = true
+		} else if elf {
+			a.ifsElfWarned = true
+		}
 		opt.Compress = compress
 		a.addItems(dir, items, opt, skipped)
 	})
@@ -216,7 +233,7 @@ func (a *App) confirmAdd(dir *Node, items []AddItem, opt AddOptions, skipped int
 
 // addItems выполняет пакет в фоне и обновляет вид.
 func (a *App) addItems(dir *Node, items []AddItem, opt AddOptions, skipped int) {
-	if !a.efsWarned && len(items) == 1 {
+	if a.isEFS() && !a.efsWarned && len(items) == 1 {
 		a.confirmEFS("", func() { a.addItems(dir, items, opt, skipped) })
 		return
 	}
@@ -233,13 +250,13 @@ func (a *App) addItems(dir *Node, items []AddItem, opt AddOptions, skipped int) 
 	}
 	a.background(T("add.busy"), func() func() {
 		start := time.Now()
-		res, err := doc.AddEFS(path, items, opt, progress)
+		res, err := doc.AddEntries(path, items, opt, progress)
 		took := time.Since(start)
 		return func() {
 			if pd != nil {
 				pd.Close()
 			}
-			a.log.Info("добавление в EFS", "dir", path, "items", len(items), "took", took, "err", err,
+			a.log.Info("добавление", "dir", path, "items", len(items), "took", took, "err", err,
 				"files", res.Files, "dirs", res.Dirs, "free", res.FreeAfter)
 			if err != nil {
 				a.afterEdit("")
@@ -262,6 +279,12 @@ func firstUnder(dir, p string) string {
 }
 
 func (a *App) showAddErr(err error) {
+	if !a.isEFS() && errors.Is(err, qnxifs.ErrNoSpace) {
+		text := addErrText(err) + "\n" + T("efs.unchanged")
+		a.setMsg(T("nospace.title"))
+		a.mb.ShowWarning(T("nospace.title"), text)
+		return
+	}
 	if errors.Is(err, efs.ErrNoSpace) {
 		d := a.doc
 		a.setMsg(T("efs.noSpaceTitle"))
@@ -325,8 +348,10 @@ func (a *App) askButtons(title, msg string, check *widget.CheckBox, labels []str
 
 // addLabel — пункт меню с подсказкой, когда недоступен.
 func (a *App) addLabel(key string) string {
-	if a.doc != nil && !a.isEFS() {
-		return Tf("cmd.offHint", T(key), T("add.onlyEFS"))
+	if a.doc != nil {
+		if why := a.addWhyNot(); why != "" {
+			return Tf("cmd.offHint", T(key), why)
+		}
 	}
 	return T(key)
 }
