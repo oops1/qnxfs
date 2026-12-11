@@ -24,6 +24,8 @@ const usage = `usage:
   qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
   qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
   qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
+  qnxfs [-format F]            add     [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-r] IMAGE DEST LOCAL
+  qnxfs [-format F]            mkdir   [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
 filesystems are detected by content, anything else is read as IFS).
@@ -31,9 +33,14 @@ filesystems are detected by content, anything else is read as IFS).
 an EFS file holds one filesystem, so N must be 1.
 -raw (cat, EFS only) writes stored bytes instead of decompressed content.
 EFS edits keep the file length: replace refills the file's extents
-and appends new ones in free unit space (compressed files are stored
-uncompressed); rm marks extents deleted. compact (EFS only) repacks
-units to regain that space; replace compacts by itself when needed.
+and appends new ones in free unit space (UCL-compressed files are
+recompressed, LZO ones stored uncompressed); rm marks extents deleted.
+compact (EFS only) repacks units to regain that space; replace and add
+compact by themselves when needed. add and mkdir (EFS only) create
+entries: add copies LOCAL (a file, or with -r a directory tree) to
+DEST with the local modification time; -z stores files UCL-compressed;
+-mode, -uid and -gid default to the siblings' mode and the parent's
+owner; mkdir -p creates missing parents.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -102,6 +109,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cmds := map[string]func([]string, *imageFlag, io.Writer, io.Writer) error{
 		"info": cmdInfo, "ls": cmdLs, "cat": cmdCat, "extract": cmdExtract,
 		"rm": cmdRm, "replace": cmdReplace, "compact": cmdCompact,
+		"add": cmdAdd, "mkdir": cmdMkdir,
 	}
 	fn, ok := cmds[args[0]]
 	if !ok {

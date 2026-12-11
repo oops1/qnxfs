@@ -370,7 +370,7 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 	} else if last >= 0 && last < len(chain)-1 {
 		w.setNext(w.head(chain[last].ui, chain[last].h.Index), ExtPtr{nullLogical, nullLogical})
 	}
-	err = ed.commit(w.buf, nil, map[string]bool{e.Path: true}, func(ni *Image) error {
+	err = ed.commit(w.buf, nil, map[string]bool{e.Path: true}, nil, func(ni *Image) error {
 		ne, _ := lookup(ni, e.Path)
 		got, err := ni.ReadFileRaw(ne)
 		if err != nil || !bytes.Equal(got, content) {
@@ -478,14 +478,14 @@ func (ed *Editor) remove(path string, tree bool) (int, error) {
 			}
 		}
 	}
-	if err := ed.commit(w.buf, gone, nil, nil); err != nil {
+	if err := ed.commit(w.buf, gone, nil, nil, nil); err != nil {
 		return 0, fmt.Errorf("%s: %w", path, err)
 	}
 	return len(gone), nil
 }
 
 // commit re-parses buf, checks it and compares the tree.
-func (ed *Editor) commit(buf []byte, gone, changed map[string]bool, extra func(*Image) error) error {
+func (ed *Editor) commit(buf []byte, gone, changed, added map[string]bool, extra func(*Image) error) error {
 	ni, err := Parse(buf)
 	if err != nil {
 		return fmt.Errorf("re-parse failed, edit discarded: %w", err)
@@ -493,7 +493,7 @@ func (ed *Editor) commit(buf []byte, gone, changed map[string]bool, extra func(*
 	if err := ni.Check(); err != nil {
 		return fmt.Errorf("%w, edit discarded", err)
 	}
-	if err := sameTree(ed.img, ni, gone, changed); err != nil {
+	if err := sameTree(ed.img, ni, gone, changed, added); err != nil {
 		return fmt.Errorf("%w, edit discarded", err)
 	}
 	if extra != nil {
@@ -505,14 +505,23 @@ func (ed *Editor) commit(buf []byte, gone, changed map[string]bool, extra func(*
 	return nil
 }
 
-// sameTree compares trees, skipping gone and content of changed.
-func sameTree(a, b *Image, gone, changed map[string]bool) error {
+// sameTree compares trees, skipping gone, added and content of changed.
+func sameTree(a, b *Image, gone, changed, added map[string]bool) error {
 	byPath := map[string]*Entry{}
 	for i := range b.Entries {
 		byPath[b.Entries[i].Path] = &b.Entries[i]
 	}
-	if !sameEntry(&a.Root, &b.Root) {
+	ra, rb := a.Root, b.Root
+	if changed[""] {
+		rb.First = ra.First
+	}
+	if !sameEntry(&ra, &rb) {
 		return fmt.Errorf("root changed")
+	}
+	for p := range added {
+		if _, ok := byPath[p]; !ok {
+			return fmt.Errorf("new entry %s missing", p)
+		}
 	}
 	parent := func(img *Image, e *Entry) string {
 		if e.Parent < 0 {
@@ -546,7 +555,7 @@ func sameTree(a, b *Image, gone, changed map[string]bool) error {
 			return fmt.Errorf("entry %s changed", x.Path)
 		}
 	}
-	if n != len(b.Entries) {
+	if n+len(added) != len(b.Entries) {
 		return fmt.Errorf("unexpected entries")
 	}
 	return nil
