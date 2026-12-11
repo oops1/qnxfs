@@ -81,6 +81,11 @@ if err != nil {
 if err := ed.Delete("etc/motd"); err != nil { /* ... */ }             // file, link, device, empty directory
 n, err := ed.DeleteTree("usr/share/doc")                                 // directory with its contents
 info, err := ed.Replace("etc/config", []byte("new content\n"))           // regular files only
+_, err = ed.MkdirAll("opt/tools", nil)                                  // missing parents too
+_, err = ed.AddFile("opt/tools/run.sh", script, &ifs.NewAttrs{Mode: 0o755})
+_, err = ed.AddSymlink("opt/tools/sh", "/bin/sh", nil)
+err = ed.Rename("opt/tools/run.sh", "start.sh")                         // same directory
+err = ed.Move("opt/tools", "usr/tools")                                 // with the subtree
 if info.BootFile {
 	log.Println("warning: a boot file was replaced")
 }
@@ -88,7 +93,7 @@ out, err := ed.Bytes() // the whole container: prefix, startup, filesystem, tail
 os.WriteFile("boot-new.ifs", out, 0o644)
 ```
 
-`ed.Image()` is the current parsed view after each edit (read-only). Errors are compared with `errors.Is`: `ifs.ErrNotFound`, `ifs.ErrNotFile`, `ifs.ErrDirNotEmpty`, `ifs.ErrTooLarge`, `ifs.ErrNoSpace`. Paths are written without a leading `/` (a leading `/` is accepted and stripped). The editor works on copies; the input `[]byte` and `*Image` are not modified.
+`ed.Image()` is the current parsed view after each edit (read-only). Errors are compared with `errors.Is`: `ifs.ErrNotFound`, `ifs.ErrNotFile`, `ifs.ErrDirNotEmpty`, `ifs.ErrTooLarge`, `ifs.ErrNoSpace`, `ifs.ErrExists`, `ifs.ErrBadName`, `ifs.ErrNotDir`, `ifs.ErrInvalidMove`. Paths are written without a leading `/` (a leading `/` is accepted and stripped). The editor works on copies; the input `[]byte` and `*Image` are not modified.
 
 Other editor methods: `ed.ReadFile(path)`, `ed.Lookup(path)`, `ed.Dirty()`, `ed.StoredSize()` (new `stored_size`), `ed.ReusedChunks()` (how many original LZO/UCL blocks were carried over without recompression), `ed.Slack()` (bytes of padding available for growth before the following data; `bounded == false` if the image ends at the end of the file or is a bare `imagefs`; a negative value means `Bytes()` will return `ErrNoSpace`).
 
@@ -173,7 +178,7 @@ The output image has the length of the input and is meant to be written to flash
 
 The guiding rule is minimal disturbance. Executables in an IFS run in place (XIP) and may be tied to their address, so:
 
-- Data of unmodified files is never moved; the start of the dirent area and `dir_offset` do not change.
+- Data of unmodified files is never moved. `dir_offset` changes only when the dirent table has to move (see Adding below).
 - **Delete** cuts the dirent out of the chain, shifting later entries up, and zero-fills the freed tail; `hdr_dir_size` stays as it was. The file data is zeroed unless the same extent is used by another remaining file.
 - **Replace**: if the new content fits into the old extent (up to the next occupied extent or the trailer) and the extent is not shared, it is written in place and the rest of the old size is zeroed. The last extent of the image may grow in place. Otherwise the content is appended to the end of the image (4096 alignment if the old file sat on a page boundary, otherwise 4), the old extent is zeroed, and `image_size` grows. Empty content is always written in place with size 0. The path, `mtime` and dirent size are kept.
 - **Boot files**: if the inode of the replaced file is `boot_ino` or `script_ino`, `ReplaceInfo.BootFile` is true. Moving such a file (or any XIP executable linked for a fixed address) can make the image unbootable.
@@ -185,7 +190,9 @@ The guiding rule is minimal disturbance. Executables in an IFS run in place (XIP
 - Container bytes before the startup header, data after the image (subject to the rule above), and filesystem-region bytes before the `imagefs` header and after `image_size` are preserved as is.
 - An unmodified editor (`Dirty() == false`) returns exactly the original bytes from `Bytes()`.
 - **EFS** edits keep the file length and the mkefs layout; see "Editing EFS" above. Untested on hardware.
-- **No new files yet.** Adding files would require growing the dirent area and shifting data. There is no rename either.
+- **Adding** (`AddFile`, `Mkdir`, `MkdirAll`, `AddSymlink`). mkifs writes the table in build-file order, not sorted, and does not write a dirent for every directory (many paths in real images have none); the editor appends the new dirent at the end of the chain and treats a directory implied by other paths as existing. The table grows in place while it fits before the first file data after it (`hdr_dir_size` grows with it). Otherwise the whole table is moved to the end of the image, with spare room of half its size (at most `RelocReserve`, 4 KiB), and `dir_offset`/`hdr_dir_size` point there; the old place is zeroed and no file data moves (`AddInfo.Relocated`, `AddInfo.DirentGrowth`). Later adds use the spare room; `Delete` compacts the table, so its room is reused too. File data is appended at the end of the image: 4-byte aligned, ELF files at the same offset within a 4 KiB page as most ELF files of the image. Inode number: the largest one in the image (without the flag bits) plus one; flag bits are never set. Symlink targets live in the dirent. Defaults for zero `NewAttrs` fields: mode from the most common permissions of the same kind (for files: ELF or not) in the directory, else in the image, else 0644 / 0755 (ELF file, directory) / 0777 (link); uid, gid and mtime from the nearest directory that has a dirent, else the most common mtime (the library never reads the clock). Names: no `/`, no NUL, not `.` or `..`, a dirent below 64 KiB (`ErrBadName`); an existing path, also an implied directory, gives `ErrExists` (images with duplicate paths exist; the editor never creates one); the parent must exist (`ErrNotFound`) and be a directory (`ErrNotDir`). Content is stored as given, like mkifs `[+raw]`: no stripping, relocation or XIP linking of ELF files. A binary that must run in place may need mkifs processing; this editor does none. Failed operations leave the editor unchanged.
+- **Rename and Move** rewrite the path of the entry and of everything below it (dirents hold full paths); file data, offsets, inode numbers, mode, owner and mtime stay. The table grows or moves by the rule above. The new parent must exist and be a directory; the root, a move into its own subtree (`ErrInvalidMove`) and an existing destination (`ErrExists`) are refused; the same path is a no-op. With duplicate paths only the first entry moves, as `Lookup` finds it. `boot_ino` and `script_ino` refer to inodes, so renaming those entries keeps the header right. The boot script and binaries refer to paths as text and are **not** updated.
+- **Unknowns**: in every image seen, `dir_offset` is the same constant right after the header, so it is not shown by real images that the boot code honours a moved table (the header field exists for that, and this library, like other parsers, follows it). After deleting added entries the appended space and a moved table stay in the image (zeros; they compress to almost nothing).
 
 Recompressed blocks are verified only by this project's own decoders, not by the vendor's boot code. Test every edited image on the real hardware, and keep the original. You use the tool at your own risk.
 
@@ -229,9 +236,9 @@ qnxfs rm      [-r] [-o OUT] IMAGE PATH...   delete (EFS: marked deleted)
 qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file
 qnxfs mark    [-kind K] [-version N] [-raw W] [-o OUT] IMAGE   print or set the image mark (IFS only)
 qnxfs compact [-o OUT] IMAGE             regain space of deleted extents (EFS only)
-qnxfs add     [-r] [-z] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE DEST LOCAL   add a file or a tree (EFS only)
-qnxfs mkdir   [-p] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE PATH              create a directory (EFS only)
-qnxfs mv      [-o OUT] IMAGE SRC DST     rename or move an entry with its subtree (EFS only)
+qnxfs add     [-r] [-z] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE DEST LOCAL   add a file or a tree
+qnxfs mkdir   [-p] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE PATH              create a directory
+qnxfs mv      [-o OUT] IMAGE SRC DST     rename or move an entry with its subtree
 ```
 
 The format is detected from the content: an EFS flash filesystem is read as EFS, anything else as IFS.
@@ -244,7 +251,7 @@ The format is detected from the content: an EFS flash filesystem is read as EFS,
 | `-r` | `rm`, `add` | `rm`: remove directories with their contents; `add`: LOCAL is a directory, its files and directories are added below DEST (other entries are skipped with a message) |
 | `-p` | `mkdir` | create missing parents; an existing directory is not an error |
 | `-mode M`, `-uid N`, `-gid N` | `add`, `mkdir` | octal permission bits, owner and group of the new entries (default: like the siblings and the parent, see "Editing EFS") |
-| `-z` | `add` | store files UCL-compressed when that is smaller |
+| `-z` | `add` | EFS only: store files UCL-compressed when that is smaller (an error for IFS, which is compressed as a whole) |
 | `-kind K`, `-version N`, `-raw W` | `mark` | set the mark kind (`application`, `emergency`, `none`; the version is kept), the version (the kind is kept) or the whole word; without them `mark` only prints |
 | `-o OUT` | `rm`, `replace`, `mark`, `compact`, `add`, `mkdir`, `mv` | write the result to OUT instead of editing IMAGE in place |
 | `-no-backup` | `rm`, `replace`, `mark`, `compact`, `add`, `mkdir`, `mv` | do not keep `IMAGE.bak` on in-place edits |
@@ -254,6 +261,8 @@ Flags go before positional arguments. Without `-image`, `info` first prints one 
 Without `-o` the image is edited in place through a temporary file and a rename; the previous image stays in `IMAGE.bak`. `extract` rejects paths with `..`, absolute paths and drive letters, and skips symbolic links and devices with a message.
 
 On EFS images `rm` (`-r` for trees) and `replace` (any size) edit as described in "Editing EFS"; the output has the same length, `-o`, `IMAGE.bak` and `-no-backup` behave as for IFS. `replace` prints the old and new size, new and freed extents and touched units (same size: the extents written in place); it says when it compacted the image first. `compact` prints the units rewritten, the bytes regained and the free space before and after; with nothing to regain it writes nothing; on IFS it is an error. `add` copies a local file with its modification time (`-r`: a tree; the whole tree is added or nothing is written) and prints the new extents and units; `mkdir` creates a directory with the parent's times. `mv` works like `mv`: if DST is an existing directory, SRC goes into it under its own name, otherwise DST is the new path. All of them print the free and reclaimable space left. The result is re-checked before it is written. Not enough space, a directory, a symbolic link, a device or a non-empty directory without `-r` is an error (exit code 1) and nothing is written. For EFS, `info` prints the unit layout (size, data/spare/erased counts, alignment), boot revision, mountpoint, root pointer, entry counts, compressed files, stored and uncompressed bytes, space statistics, header ECC (valid, bad and without ECC), consistency check, free and reclaimable space for content, omitted entries and trailing bytes. `ls` uses the same columns as for IFS, without the offset; the size of a compressed file is its uncompressed size, followed by a `z` marker. `cat` and `extract` write decompressed content; `extract` skips symbolic links and devices with a message.
+
+On IFS images `add`, `mkdir` and `mv` edit the selected image (`-image N`) as described in "Editing policy and caveats"; they print the new inode number and data offset and whether the dirent table was moved, then the `stored_size` change and slack like the other commands, and remind that content is stored without ELF processing and boot scripts are not updated. `add -r` adds the whole tree or nothing.
 
 Git Bash on Windows: MSYS turns arguments like `/etc/hosts` into a Windows path (`C:/Program Files/Git/etc/hosts`). Write entry paths without the leading slash: `etc/hosts`.
 
@@ -288,6 +297,8 @@ Branching follows git-flow: `main` holds releases, `develop` is for integration,
 The project is inspired by [jtang613/qnx_dumpers](https://github.com/jtang613/qnx_dumpers) and [binwalk-ng/qnx-ifs](https://github.com/binwalk-ng/qnx-ifs). The `ifs` parser started as a Go port of the Rust crate binwalk-ng/qnx-ifs (MIT), and its test vectors are reused.
 
 ## Roadmap
+
+IFS: mkifs-style ELF processing of added files, updating boot scripts after a rename, shrinking the image after deletes and moving a relocated dirent table back are not implemented. Edits are not verified on hardware.
 
 EFS: moving extents between units (a full reclaim through the spare unit), devices and FIFOs as new entries and LZO recompression are not implemented.
 

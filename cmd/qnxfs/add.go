@@ -98,6 +98,12 @@ func cmdAdd(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		}
 		return fmt.Errorf("%s is a directory (use -r)", local)
 	}
+	if ied, ok, err := loadIFS(image, sel); err != nil || ok {
+		if err != nil {
+			return err
+		}
+		return addIFS(ied, image, dest, local, recursive, &a, &o, stdout, stderr)
+	}
 	ed, err := editEFS(image, "add", sel)
 	if err != nil {
 		return err
@@ -193,6 +199,12 @@ func cmdMkdir(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	at, err := a.attrs(0)
 	if err != nil {
 		return err
+	}
+	if ied, ok, err := loadIFS(image, sel); err != nil || ok {
+		if err != nil {
+			return err
+		}
+		return mkdirIFS(ied, image, dest, parents, &a, &o, stdout)
 	}
 	ed, err := editEFS(image, "mkdir", sel)
 	if err != nil {

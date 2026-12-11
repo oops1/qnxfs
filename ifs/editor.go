@@ -339,7 +339,7 @@ func (ed *Editor) remove(set map[int]bool) error {
 		if e.Kind != KindFile || !set[e.DirentOffset] || e.Size == 0 {
 			continue
 		}
-		if e.Offset >= h.HdrDirSize && !ed.shared(e, set) {
+		if !touchesMeta(h, e.Offset, e.Size) && !ed.shared(e, set) {
 			clear(fs[e.Offset : e.Offset+e.Size])
 		}
 	}
@@ -358,6 +358,12 @@ func (ed *Editor) finish(fs []byte) error {
 }
 
 func alignUp(v, a int) int { return (v + a - 1) / a * a }
+
+// touchesMeta reports an extent over the header or dirent table.
+func touchesMeta(h ImageHeader, off, size int) bool {
+	hdrEnd := min(h.DirOffset, ImageHeaderSize+len(h.RawMountpoint)+1)
+	return off < hdrEnd || off < h.HdrDirSize && off+size > h.DirOffset
+}
 
 func (ed *Editor) isBoot(e *Entry) bool {
 	h := ed.view.Header
@@ -387,7 +393,7 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 		BootFile: ed.isBoot(e),
 	}
 	// Extents touching header or dirents are never rewritten.
-	movable := e.Size > 0 && e.Offset >= h.HdrDirSize && !ed.shared(e, map[int]bool{e.DirentOffset: true})
+	movable := e.Size > 0 && !touchesMeta(h, e.Offset, e.Size) && !ed.shared(e, map[int]bool{e.DirentOffset: true})
 
 	next, last := h.ImageSize-4, true
 	for i := range ed.view.Entries {
@@ -396,6 +402,9 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 			o.Offset >= e.Offset && o.Offset < next {
 			next, last = o.Offset, false
 		}
+	}
+	if h.DirOffset > e.Offset && h.DirOffset < next {
+		next, last = h.DirOffset, false // relocated table
 	}
 	capacity := max(next-e.Offset, 0)
 
@@ -427,6 +436,9 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 			align = 4096
 		}
 		off := alignUp(h.ImageSize-4, align)
+		if isELF(content) && align != 4096 {
+			off = ed.dataOffset(h.ImageSize-4, content)
+		}
 		imageSize = alignUp(off+n, 4) + 4
 		if n > math.MaxUint32 || imageSize > math.MaxUint32 {
 			return ReplaceInfo{}, ErrTooLarge
