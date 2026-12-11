@@ -314,6 +314,28 @@ func TestCLIBareImageSelection(t *testing.T) {
 	}
 }
 
+func TestCLIReservedStartupField(t *testing.T) {
+	data := bootImage(buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "etc", mode: 0o040755},
+		{path: "etc/hosts", mode: 0o100644, data: []byte("127.0.0.1 r\n")},
+	}))
+	le.PutUint16(data[10:], 42)
+	le.PutUint32(data[52:], 0x3000001a)
+	image := filepath.Join(t.TempDir(), "r.ifs")
+	if err := os.WriteFile(image, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errs, code := runCLI(t, "info", image)
+	if code != 0 || !strings.Contains(out, "bootable images:  1") || !strings.Contains(out, "machine 42") ||
+		!strings.Contains(out, "reserved:       0x0 0x3000001a 0x0 0x0") {
+		t.Fatalf("info %d: %s %s", code, out, errs)
+	}
+	if out, errs, code = runCLI(t, "cat", image, "etc/hosts"); code != 0 || out != "127.0.0.1 r\n" {
+		t.Fatalf("cat: %q %s", out, errs)
+	}
+}
+
 func mustRead(t *testing.T, p string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(p)

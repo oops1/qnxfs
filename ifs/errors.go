@@ -9,7 +9,7 @@ import (
 var (
 	ErrTruncated             = errors.New("data truncated while parsing")
 	ErrBadStartupHeader      = errors.New("invalid QNX IFS startup header")
-	ErrBadStartupHeaderZeros = errors.New("startup header zero fields not zero")
+	ErrBadStartupHeaderZeros = errors.New("startup header zero fields not zero") // strict mode
 	ErrBadImageHeader        = errors.New("invalid QNX IFS image filesystem header")
 	ErrDecompressTooLarge    = errors.New("decompressed size exceeds configured limit")
 	ErrLimitsExceeded        = errors.New("parsing limit exceeded")

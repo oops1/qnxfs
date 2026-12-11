@@ -252,8 +252,14 @@ func cmdInfo(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		fmt.Fprintf(w, "  compression:    %s%s\n", s.Compress, map[bool]string{true: " (gzip framing)"}[img.GzipFramed])
 		fmt.Fprintf(w, "  startup_size:   %#x\n  stored_size:    %#x\n  imagefs_size:   %#x\n", s.StartupSize, s.StoredSize, s.ImagefsSize)
 		fmt.Fprintf(w, "  ram_paddr:      %#x\n  ram_size:       %#x\n  image_paddr:    %#x\n", s.RamPaddr, s.RamSize, s.ImagePaddr)
+		if s.Zero0 != 0 || s.Reserved != [3]uint32{} {
+			fmt.Fprintf(w, "  reserved:       %#x %#x %#x %#x\n", s.Zero0, s.Reserved[0], s.Reserved[1], s.Reserved[2])
+		}
 		if c, ok := img.StartupChecksum(); ok {
 			fmt.Fprintf(w, "  checksum:       %s\n", checksumText(c))
+		}
+		if c, ok := img.StoredChecksum(); ok {
+			fmt.Fprintf(w, "  stored sum:     %s\n", checksumText(c))
 		}
 		if ed, err := qnxifs.NewEditor(img); err == nil {
 			fmt.Fprintf(w, "  slack:          %s\n", slackText(ed))

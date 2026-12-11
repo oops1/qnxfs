@@ -9,13 +9,13 @@ type ImageLocation struct {
 
 // ScanImages lists bootable images in data, in order, non-overlapping.
 //
-// Only strictly valid startup headers whose stored extent fits are
+// Only valid startup headers whose stored extent fits are
 // reported; nothing is decompressed. An empty result means no
 // bootable image (data may still be a bare imagefs).
 func ScanImages(data []byte) []ImageLocation {
 	var out []ImageLocation
 	for pos := 0; pos < len(data); {
-		off, hdr, ok := findStartupHeader(data[pos:], false)
+		off, hdr, ok := findStartupHeader(data[pos:], checkDefault)
 		if !ok {
 			break
 		}

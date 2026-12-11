@@ -46,9 +46,9 @@ func chunkTable(stored, region []byte, c Compress) []origChunk {
 		if block == nil {
 			break
 		}
-		dec, err := codec.dec(block, BlockMaxOutput)
+		dec, err := codec.dec(block, len(region)-at)
 		end := at + len(dec)
-		if err != nil || len(dec) > BlockMaxOutput || end > len(region) || !bytes.Equal(dec, region[at:end]) {
+		if err != nil || end > len(region) || !bytes.Equal(dec, region[at:end]) {
 			return nil
 		}
 		out = append(out, origChunk{block, at, end})
@@ -117,4 +117,55 @@ func appendChunks(out, data []byte, codec blockCodec) ([]byte, error) {
 		pos += n
 	}
 	return out, nil
+}
+
+// chainTail returns stored bytes after the chunk terminator.
+func chainTail(image []byte, startupSize int) ([]byte, bool) {
+	if startupSize < 0 || startupSize > len(image) {
+		return nil, false
+	}
+	end, ok := chainEnd(image[startupSize:])
+	if !ok {
+		return nil, false
+	}
+	return image[startupSize+end:], true
+}
+
+// isSumTrailer reports zero padding plus one checksum word.
+func isSumTrailer(image, tail []byte) bool {
+	n := len(tail)
+	if n < 4 || n > 7 || len(image)%4 != 0 {
+		return false
+	}
+	for _, b := range tail[:n-4] {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// StoredChecksum returns the whole stored image checksum pair.
+//
+// Some LZO/UCL images end with zero padding and a word after the
+// chunk terminator that makes the stored image sum to zero.
+// ok is false when the image has no such trailer.
+func (img *Image) StoredChecksum() (Checksums, bool) {
+	s := img.Startup
+	if s == nil || s.Compress != CompressLzo && s.Compress != CompressUcl {
+		return Checksums{}, false
+	}
+	image, ok := span(img.source, img.StartupOffset, img.StartupOffset+s.StoredSize)
+	if !ok {
+		return Checksums{}, false
+	}
+	tail, ok := chainTail(image, s.StartupSize)
+	if !ok || !isSumTrailer(image, tail) {
+		return Checksums{}, false
+	}
+	end := len(image) - 4
+	return Checksums{
+		Stored:   s.Endian.order().Uint32(image[end:]),
+		Computed: ChecksumRegion(image[:end], s.Endian),
+	}, true
 }
