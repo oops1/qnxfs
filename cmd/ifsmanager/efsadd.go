@@ -26,6 +26,25 @@ type AddOptions struct {
 	Compress bool // UCL, if it shrinks
 	Replace  bool // existing files are replaced
 	Skip     bool // existing files are skipped
+	ELF      qnxifs.ELFMode
+}
+
+// ELFItem — что сделано с одной программой.
+type ELFItem struct {
+	Path   string
+	Report qnxifs.ELFReport
+}
+
+// elfCounts — обработано и записано как есть.
+func elfCounts(list []ELFItem) (done, raw int) {
+	for _, x := range list {
+		if x.Report.Processed {
+			done++
+		} else {
+			raw++
+		}
+	}
+	return done, raw
 }
 
 // AddResult — итог пакета.
@@ -38,6 +57,7 @@ type AddResult struct {
 	IFS                   bool
 	FreeBefore, FreeAfter int
 	First                 string // first new path
+	ELF                   []ELFItem
 }
 
 // AddError — пакет прерван на элементе Item.
@@ -149,10 +169,11 @@ func addAll(ops entryOps, dir string, items []AddItem, opt AddOptions, progress 
 				res.Skipped++
 				continue
 			case k == efs.KindFile && it.Kind == efs.KindFile && opt.Replace:
-				ri, rerr := ops.replace(p, it.Data)
+				ri, rerr := ops.replace(p, it.Data, fileOpts{ELF: opt.ELF})
 				if rerr != nil {
 					return &AddError{p, rerr}
 				}
+				res.noteELF(p, it.Data, ri)
 				res.Replaced++
 				res.Bytes += len(it.Data)
 				res.Compacted = res.Compacted || ri.Compacted
@@ -169,12 +190,15 @@ func addAll(ops entryOps, dir string, items []AddItem, opt AddOptions, progress 
 			info, ierr = ops.symlink(p, it.Target, it.Mtime)
 			res.Links++
 		default:
-			info, ierr = ops.addFile(p, it.Data, it.Mtime, opt.Compress)
+			info, ierr = ops.addFile(p, it.Data, it.Mtime, fileOpts{Compress: opt.Compress, ELF: opt.ELF})
 			res.Files++
 			res.Bytes += len(it.Data)
 		}
 		if ierr != nil {
 			return &AddError{p, ierr}
+		}
+		if it.Kind == efs.KindFile {
+			res.noteELF(p, it.Data, info)
 		}
 		if res.First == "" {
 			res.First = p
@@ -184,6 +208,13 @@ func addAll(ops entryOps, dir string, items []AddItem, opt AddOptions, progress 
 		*changed = true
 	}
 	return nil
+}
+
+// noteELF запоминает отчёт по программе IFS.
+func (r *AddResult) noteELF(p string, data []byte, info opInfo) {
+	if r.IFS && isELF(data) {
+		r.ELF = append(r.ELF, ELFItem{p, info.ELF})
+	}
 }
 
 // fileTime — время файла в секундах QNX.
@@ -254,6 +285,8 @@ func addErrText(err error) string {
 		return item + T("add.badName") + "\n" + err.Error()
 	case errors.Is(err, efs.ErrNotDir), errors.Is(err, qnxifs.ErrNotDir):
 		return item + T("add.notDir")
+	case errors.Is(err, qnxifs.ErrELFUnsupported), errors.Is(err, qnxifs.ErrNotELF):
+		return item + T("elf.failed") + "\n" + err.Error()
 	}
 	return item + editErrText(err)
 }
@@ -278,6 +311,10 @@ func fmtAddSummary(r AddResult, skippedLocal int) string {
 	}
 	if r.Relocated {
 		s += " " + T("msg.addedRelocated")
+	}
+	if len(r.ELF) > 0 {
+		done, raw := elfCounts(r.ELF)
+		s += "; " + Tf("elf.counts", done, raw)
 	}
 	return s
 }

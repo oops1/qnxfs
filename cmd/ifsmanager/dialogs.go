@@ -123,7 +123,24 @@ func (a *App) viewNode(n *Node) {
 	if cw, ch := a.eng.CanvasSize(); cw < w+40 || ch < h+40 {
 		w, h = min(w, cw-40), min(h, ch-40)
 	}
-	dlg, primary := a.dialogFrame(Tf("view.title", n.Name), header, tb, w, h)
+	var content widget.Widget = tb
+	if s, _, err := a.doc.BootScript(); err == nil && a.doc.isScriptEntry(n.Entry) {
+		cb := widget.NewCheckBox(T("view.decoded"))
+		decoded := s.String()
+		cb.OnChange = func(on bool) {
+			if on {
+				tb.SetText(decoded)
+			} else {
+				tb.SetText(body)
+			}
+		}
+		dock := widget.NewDockPanel()
+		dock.AddChild(dockInset(cb, widget.DockTop, w, 34, 0, 0, 0, 4))
+		dock.AddChild(tb)
+		content = dock
+		a.viewDecoded = cb
+	}
+	dlg, primary := a.dialogFrame(Tf("view.title", n.Name), header, content, w, h)
 	a.showDialog(dlg, primary)
 	a.eng.SetFocus(tb)
 }
@@ -400,13 +417,17 @@ func (a *App) entryProperties(n *Node) {
 	}
 	if e.Kind == qnxifs.KindFile {
 		sec(T("sec.content"))
-		if data, err := a.doc.ReadFile(n); err == nil {
+		data, err := a.doc.ReadFile(n)
+		if err == nil {
 			add(T("p.detected"), DescribeContent(data))
 		} else {
 			add(T("p.detected"), Tf("p.error", err.Error()))
 		}
 		if x == nil {
 			add(T("p.boot"), yesNo(a.doc.IsBootFile(e)))
+			if err == nil {
+				a.elfRows(e, data, sec, add)
+			}
 		}
 	}
 	a.showProps(Tf("eprops.title", n.Name), rows)

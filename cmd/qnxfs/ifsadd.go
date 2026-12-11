@@ -32,7 +32,39 @@ func ifsAttrs(a *attrFlags, mtime uint32) (*qnxifs.NewAttrs, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &qnxifs.NewAttrs{Mode: e.Mode, UID: e.UID, GID: e.GID, Mtime: e.Mtime}, nil
+	mode, err := parseELFMode(a.elf)
+	if err != nil {
+		return nil, err
+	}
+	return &qnxifs.NewAttrs{Mode: e.Mode, UID: e.UID, GID: e.GID, Mtime: e.Mtime, ELF: mode}, nil
+}
+
+func parseELFMode(s string) (qnxifs.ELFMode, error) {
+	switch s {
+	case "", "raw":
+		return qnxifs.ELFRaw, nil
+	case "process":
+		return qnxifs.ELFProcess, nil
+	case "auto":
+		return qnxifs.ELFAuto, nil
+	}
+	return 0, usageError("-elf must be raw, process or auto")
+}
+
+// printELF reports ELF processing of one file.
+func printELF(w io.Writer, p string, mode qnxifs.ELFMode, r qnxifs.ELFReport) {
+	p = "/" + strings.Trim(p, "/")
+	switch {
+	case r.Processed:
+		data := "copied to RAM"
+		if r.DataInPlace {
+			data = "used in place"
+		}
+		fmt.Fprintf(w, "elf %s: processed, %d sections removed, kept %v, %d bytes zeroed, text paddr %#x, data %s\n",
+			p, len(r.Removed), r.Kept, r.ZeroedBytes, r.TextPaddr, data)
+	case mode == qnxifs.ELFAuto && r.Reason != "" && !strings.Contains(r.Reason, qnxifs.ErrNotELF.Error()):
+		fmt.Fprintf(w, "elf %s: stored raw: %s\n", p, r.Reason)
+	}
 }
 
 // ifsIsDir reports a directory, with or without its own dirent.
@@ -48,7 +80,7 @@ func ifsIsDir(ed *editSession, p string) bool {
 	return p == ""
 }
 
-const ifsCaveat = "note: content is stored as given (no ELF processing); boot scripts are not updated\n"
+const ifsCaveat = "note: boot scripts are not updated\n"
 
 func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrFlags, o *outputFlags, stdout, stderr io.Writer) error {
 	if !recursive {
@@ -68,7 +100,8 @@ func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrF
 		if err != nil {
 			return fmt.Errorf("%w; nothing written", pathHint(err, dest))
 		}
-		fmt.Fprintf(stdout, "added /%s (%d bytes at %#x, %s)\n", strings.Trim(dest, "/"), len(content), info.Offset, relocNote(ed, info))
+		fmt.Fprintf(stdout, "added /%s (%d bytes at %#x, %s)\n", strings.Trim(dest, "/"), info.Size, info.Offset, relocNote(ed, info))
+		printELF(stderr, dest, at.ELF, info.ELF)
 		fmt.Fprint(stderr, ifsCaveat)
 		return ed.finish(image, o, stdout)
 	}
@@ -111,6 +144,9 @@ func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrF
 					return err2
 				}
 				info, err = ed.AddFile(target, content, at)
+				if err == nil {
+					printELF(stderr, target, at.ELF, info.ELF)
+				}
 				files++
 			default:
 				fmt.Fprintf(stderr, "skipping %s (not a regular file or directory)\n", p)
@@ -171,19 +207,37 @@ func mkdirIFS(ed *editSession, image, dest string, parents bool, a *attrFlags, o
 	return ed.finish(image, o, stdout)
 }
 
-func mvIFS(ed *editSession, image, src, dst string, o *outputFlags, stdout, stderr io.Writer) error {
+func mvIFS(ed *editSession, image, src, dst string, ro qnxifs.RenameOptions, o *outputFlags, stdout, stderr io.Writer) error {
 	src, dst = strings.Trim(src, "/"), strings.Trim(dst, "/")
 	if dst != src && ifsIsDir(ed, dst) {
 		dst = strings.TrimPrefix(dst+"/"+path.Base(src), "/")
 	}
-	if err := ed.Move(src, dst); err != nil {
+	var found []qnxifs.PathRef
+	if ro == (qnxifs.RenameOptions{}) {
+		found = ed.FindPathRefs(src)
+	}
+	if ro.DryRun {
+		ro.UpdateTextFiles = true
+	}
+	refs, err := ed.MoveEx(src, dst, ro)
+	if err != nil {
 		return fmt.Errorf("%w; nothing written", pathHint(err, src))
+	}
+	if ro.DryRun {
+		fmt.Fprintf(stdout, "would move /%s -> /%s; %d path references\n", src, dst, len(refs))
+		printRefs(stdout, refs, 0)
+		return nil
 	}
 	if !ed.Dirty() {
 		fmt.Fprintf(stdout, "/%s is already there; nothing written\n", src)
 		return nil
 	}
 	fmt.Fprintf(stdout, "moved /%s -> /%s\n", src, dst)
-	fmt.Fprint(stderr, "note: boot scripts that name the old path are not updated\n")
+	if ro.UpdateScript || ro.UpdateTextFiles {
+		printRefs(stdout, refs, 0)
+	} else if len(found) > 0 {
+		fmt.Fprintf(stderr, "warning: %d path references to /%s were not updated (use -script, -text; -n lists them):\n", len(found), src)
+		printRefs(stderr, found, 5)
+	}
 	return ed.finish(image, o, stdout)
 }

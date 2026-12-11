@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"image"
 	"path/filepath"
@@ -16,7 +15,7 @@ import (
 // hasELF — в пакете есть программа (ELF).
 func hasELF(items []AddItem) bool {
 	for _, it := range items {
-		if it.Kind == efs.KindFile && bytes.HasPrefix(it.Data, []byte("\x7fELF")) {
+		if it.Kind == efs.KindFile && isELF(it.Data) {
 			return true
 		}
 	}
@@ -182,7 +181,7 @@ func (a *App) askExists(files []string, next func(AddOptions)) {
 		shown[i] = DisplayPath(f)
 	}
 	msg := Tf("add.existsN", len(files)) + "\n" + listHead(shown, 6)
-	a.askButtons(T("add.existsTitle"), msg, nil, []string{T("add.replace"), T("add.skip"), T("dlg.cancel")}, func(i int, _ bool) {
+	a.askButtons(T("add.existsTitle"), msg, nil, []string{T("add.replace"), T("add.skip"), T("dlg.cancel")}, func(i int) {
 		switch i {
 		case 0:
 			next(AddOptions{Replace: true})
@@ -206,29 +205,39 @@ func (a *App) confirmAdd(dir *Node, items []AddItem, opt AddOptions, skipped int
 	if skipped > 0 {
 		lines = append(lines, Tf("add.skippedLocal", skipped))
 	}
-	elf := !a.isEFS() && !a.ifsElfWarned && hasELF(items)
-	switch {
-	case a.isEFS() && !a.efsWarned:
+	if a.isEFS() && !a.efsWarned {
 		lines = append(lines, "", T("efs.caution"))
-	case elf:
-		lines = append(lines, "", T("ifs.elfNote"))
 	}
+	var extras []widget.Widget
 	var check *widget.CheckBox
 	if a.isEFS() && a.doc.efsStats.Compressed > 0 && files > 0 {
 		check = widget.NewCheckBox(T("add.compress"))
+		extras = append(extras, dockInset(check, widget.DockBottom, askWidth, 30, 18, 0, 18, 0))
 	}
-	a.askButtons(T("add.title"), strings.Join(lines, "\n"), check, []string{T("add.ok"), T("dlg.cancel")}, func(i int, compress bool) {
+	var pick *elfPick
+	if !a.isEFS() && hasELF(items) {
+		pick = a.elfSelector(askWidth)
+		extras = append(extras, pick.parts...)
+	}
+	a.elfPick = pick
+	dlg := a.askButtons(T("add.title"), strings.Join(lines, "\n"), extras, []string{T("add.ok"), T("dlg.cancel")}, func(i int) {
+		a.elfPick = nil
 		if i != 0 {
 			return
 		}
 		if a.isEFS() {
 			a.efsWarned = true
-		} else if elf {
-			a.ifsElfWarned = true
 		}
-		opt.Compress = compress
+		opt.Compress = check != nil && check.IsChecked()
+		if pick != nil {
+			opt.ELF = pick.mode()
+			a.keepELFMode(opt.ELF)
+		}
 		a.addItems(dir, items, opt, skipped)
 	})
+	if pick != nil {
+		pick.dlg = dlg
+	}
 }
 
 // addItems выполняет пакет в фоне и обновляет вид.
@@ -265,6 +274,7 @@ func (a *App) addItems(dir *Node, items []AddItem, opt AddOptions, skipped int) 
 			}
 			a.afterEdit(firstUnder(path, res.First))
 			a.setMsg(fmtAddSummary(res, skipped))
+			a.showELFResult(res.ELF, opt.ELF)
 		}
 	})
 }
@@ -296,13 +306,19 @@ func (a *App) showAddErr(err error) {
 	a.mb.ShowError(T("add.title"), text)
 }
 
-// askButtons — диалог с подписанными кнопками и флажком.
-func (a *App) askButtons(title, msg string, check *widget.CheckBox, labels []string, onPick func(i int, checked bool)) {
+const askWidth = 560
+
+// askButtons — диалог с подписанными кнопками; extras — сверху вниз.
+func (a *App) askButtons(title, msg string, extras []widget.Widget, labels []string, onPick func(i int)) *widget.Dialog {
+	return a.askButtonsW(askWidth, title, msg, extras, labels, onPick)
+}
+
+// askButtonsW — то же с шириной w.
+func (a *App) askButtonsW(w int, title, msg string, extras []widget.Widget, labels []string, onPick func(i int)) *widget.Dialog {
 	lines := strings.Split(msg, "\n")
-	w := 520
 	h := 120 + 22*len(lines)
-	if check != nil {
-		h += 34
+	for _, x := range extras {
+		h += x.Bounds().Dy()
 	}
 	dlg := widget.NewDialog(title, w, h)
 	dock := widget.NewDockPanel()
@@ -319,7 +335,7 @@ func (a *App) askButtons(title, msg string, check *widget.CheckBox, labels []str
 		b.SetBounds(image.Rect(0, 0, bw, 32))
 		b.OnClick = func() {
 			a.eng.CloseModal(dlg)
-			onPick(i, check != nil && check.IsChecked())
+			onPick(i)
 		}
 		if i == 0 {
 			first = b
@@ -327,8 +343,8 @@ func (a *App) askButtons(title, msg string, check *widget.CheckBox, labels []str
 		buttons.AddChild(b)
 	}
 	dock.AddChild(buttons)
-	if check != nil {
-		dock.AddChild(dockInset(check, widget.DockBottom, w, 30, 18, 0, 18, 0))
+	for i := len(extras) - 1; i >= 0; i-- {
+		dock.AddChild(extras[i])
 	}
 	col := widget.NewStackPanel(widget.OrientationVertical)
 	for i, l := range lines {
@@ -340,10 +356,11 @@ func (a *App) askButtons(title, msg string, check *widget.CheckBox, labels []str
 	dock.AddChild(newInset(col, 18, 12, 18, 0))
 	dlg.DefaultAction = func() {
 		a.eng.CloseModal(dlg)
-		onPick(0, check != nil && check.IsChecked())
+		onPick(0)
 	}
 	dlg.SetContent(dock)
 	a.showDialog(dlg, first)
+	return dlg
 }
 
 // addLabel — пункт меню с подсказкой, когда недоступен.

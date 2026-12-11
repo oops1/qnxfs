@@ -190,14 +190,16 @@ func (a *App) doMove(n *Node, newPath string, isMove bool) {
 		return
 	}
 	if !a.isEFS() && !a.moveChecked {
-		a.confirmIFSMove(old, func() {
-			a.moveChecked = true
-			defer func() { a.moveChecked = false }()
-			a.doMove(n, newPath, isMove)
-		})
-		return
+		if refs := a.doc.PlanMove(n, newPath); len(refs) > 0 {
+			a.confirmRefs(old, newPath, refs, func(o qnxifs.RenameOptions) {
+				a.moveChecked, a.moveOpts = true, o
+				defer func() { a.moveChecked, a.moveOpts = false, qnxifs.RenameOptions{} }()
+				a.doMove(n, newPath, isMove)
+			})
+			return
+		}
 	}
-	info, err := a.doc.MoveEntry(n, newPath)
+	info, refs, err := a.doc.MoveEntryEx(n, newPath, a.moveOpts)
 	if err != nil {
 		a.log.Error("перенос", "from", old, "to", newPath, "err", err)
 		text := moveErrText(err, newPath)
@@ -211,7 +213,15 @@ func (a *App) doMove(n *Node, newPath string, isMove bool) {
 	if info.Compacted {
 		msg += ", " + T("msg.addedCompact")
 	}
+	if len(refs) > 0 {
+		done, left := refCounts(refs)
+		msg += "; " + Tf("refs.counts", done, left)
+	}
+	a.refsLast = refs
 	a.setMsg(msg)
+	if len(refs) > 0 {
+		a.showRefsResult(refs)
+	}
 }
 
 func moveErrText(err error, dst string) string {
@@ -243,30 +253,6 @@ func editErrText(err error) string {
 		return t
 	}
 	return Tf("err.editGeneric", err.Error())
-}
-
-// confirmIFSMove: разовое предупреждение и строки сценария.
-func (a *App) confirmIFSMove(old string, next func()) {
-	var parts []string
-	if !a.ifsMoveWarned {
-		parts = append(parts, T("ifs.moveNote"))
-	}
-	if lines, total := a.doc.ScriptMentions(old); total > 0 {
-		parts = append(parts, Tf("ifs.scriptHits", DisplayPath(old), total)+"\n"+listHead(lines, 5))
-		if total > len(lines) {
-			parts[len(parts)-1] += "\n" + Tf("list.more", total-len(lines))
-		}
-	}
-	if len(parts) == 0 {
-		next()
-		return
-	}
-	a.mb.ShowSeverity(T("ifs.moveTitle"), strings.Join(parts, "\n\n")+"\n\n"+T("efs.proceed"), widget.SeverityWarning, widget.MBYesNo, func(r widget.MessageBoxResult) {
-		if r == widget.MBResultYes {
-			a.ifsMoveWarned = true
-			next()
-		}
-	})
 }
 
 // afterMove: пути текущего каталога и дерева сдвигаются.

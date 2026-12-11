@@ -202,12 +202,13 @@ func (ed *Editor) noteAdd(x expected, content []byte) {
 	ed.batch.want = append(ed.batch.want, x)
 }
 
-func (ed *Editor) noteReplace(i int, content []byte, off int) {
+func (ed *Editor) noteReplace(i int, content []byte, off int, ino, mode uint32) {
 	if ed.batch == nil {
 		return
 	}
 	w := &ed.batch.want[i]
 	w.offset, w.size, w.startOff, w.sum = off, len(content), -1, sha256.Sum256(content)
+	w.ino, w.mode = ino, mode
 }
 
 func (ed *Editor) noteRemove(idx []int) {
