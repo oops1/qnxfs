@@ -192,12 +192,47 @@ func ParseWithLimits(data []byte, l Limits) (*Image, error) {
 		u.Index, u.Offset, u.Size = i, i*img.UnitSize, img.UnitSize
 		img.parseHeads(u, data[u.Offset:u.Offset+u.Size])
 	}
+	return img.build(pow2, nil)
+}
+
+// reparse parses buf where only touched units changed.
+func (img *Image) reparse(buf []byte, touched map[int]bool) (*Image, error) {
+	ni := &Image{Endian: img.Endian, UnitSize: img.UnitSize, data: buf, limits: img.limits, Trailing: img.Trailing}
+	ni.Units = make([]Unit, len(img.Units))
+	placed := map[int]bool{}
+	for i := range ni.Units {
+		u := &ni.Units[i]
+		if touched[i] {
+			u.Index, u.Offset, u.Size = i, i*ni.UnitSize, ni.UnitSize
+			ni.parseHeads(u, buf[u.Offset:u.Offset+u.Size])
+			continue
+		}
+		o := &img.Units[i]
+		*u = Unit{Index: i, Offset: o.Offset, Size: o.Size, Heads: o.Heads}
+		placed[i] = true
+	}
+	pow2 := uint16(0)
+	for 1<<pow2 < ni.UnitSize {
+		pow2++
+	}
+	ni, err := ni.build(pow2, placed)
+	if err == nil {
+		ni.maxExt, ni.reserve = img.maxExt, img.reserve
+	}
+	return ni, err
+}
+
+// build finishes parsing once unit headers are read.
+func (img *Image) build(pow2 uint16, placed map[int]bool) (*Image, error) {
+	n := len(img.Units)
 	if err := img.findBoot(); err != nil {
 		return nil, err
 	}
 	img.base = make([]int, n)
 	for i := range img.Units {
-		img.placeText(&img.Units[i])
+		if !placed[i] {
+			img.placeText(&img.Units[i])
+		}
 		img.base[i] = img.nheads
 		img.nheads += len(img.Units[i].Heads)
 		for hi := range img.Units[i].Heads {
@@ -213,7 +248,9 @@ func ParseWithLimits(data []byte, l Limits) (*Image, error) {
 	if err := img.walkRoot(); err != nil {
 		return nil, err
 	}
-	img.maxExt, img.reserve = img.conventions()
+	if placed == nil {
+		img.maxExt, img.reserve = img.conventions()
+	}
 	return img, nil
 }
 

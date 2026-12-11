@@ -63,9 +63,10 @@ type Editor struct {
 	endian        Endian
 	limits        Limits
 
-	view  *Image
-	dirty bool
-	enc   *encoded // cached stored bytes, nil when stale
+	view      *Image
+	dirty     bool
+	markDirty bool     // only the startup mark changed
+	enc       *encoded // cached stored bytes, nil when stale
 }
 
 // encoded is the stored form of the current region.
@@ -208,8 +209,8 @@ func (ed *Editor) commit(fs []byte) error {
 // container; Bytes applies the size updates.
 func (ed *Editor) Image() *Image { return ed.view }
 
-// Dirty reports whether the image was modified.
-func (ed *Editor) Dirty() bool { return ed.dirty }
+// Dirty reports whether the image or its mark was modified.
+func (ed *Editor) Dirty() bool { return ed.dirty || ed.markDirty }
 
 func cleanPath(path string) string { return strings.TrimLeft(path, "/") }
 
@@ -459,7 +460,7 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 // (ErrNoSpace when it is too short) and shrinkage inserts filler.
 // An image ending at EOF, or a bare imagefs, may change the length.
 func (ed *Editor) Bytes() ([]byte, error) {
-	if !ed.dirty {
+	if !ed.Dirty() {
 		return bytes.Clone(ed.orig), nil
 	}
 	if !ed.boot {
@@ -498,6 +499,7 @@ func (ed *Editor) Bytes() ([]byte, error) {
 			return nil, err
 		}
 	}
+	so.PutUint32(sec[ed.startup.MarkOffset:], ed.startup.MarkRaw)
 	if ed.startupValid {
 		end := ed.startup.StartupSize - 4
 		so.PutUint32(sec[end:], ChecksumRegion(sec[:end], ed.startup.Endian))

@@ -23,7 +23,11 @@ const usage = `usage:
   qnxfs [-format F] [-image N] extract [-image N] IMAGE DIR
   qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
   qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
+  qnxfs             [-image N] mark    [-image N] [-o OUT] [-no-backup] [-kind K] [-version N] [-raw W] IMAGE
   qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
+  qnxfs [-format F]            add     [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-r] IMAGE DEST LOCAL
+  qnxfs [-format F]            mkdir   [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
+  qnxfs [-format F]            mv      [-o OUT] [-no-backup] IMAGE SRC DST
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
 filesystems are detected by content, anything else is read as IFS).
@@ -31,9 +35,19 @@ filesystems are detected by content, anything else is read as IFS).
 an EFS file holds one filesystem, so N must be 1.
 -raw (cat, EFS only) writes stored bytes instead of decompressed content.
 EFS edits keep the file length: replace refills the file's extents
-and appends new ones in free unit space (compressed files are stored
-uncompressed); rm marks extents deleted. compact (EFS only) repacks
-units to regain that space; replace compacts by itself when needed.
+and appends new ones in free unit space (UCL-compressed files are
+recompressed, LZO ones stored uncompressed); rm marks extents deleted.
+compact (EFS only) repacks units to regain that space; replace and add
+compact by themselves when needed. add and mkdir (EFS only) create
+entries: add copies LOCAL (a file, or with -r a directory tree) to
+DEST with the local modification time; -z stores files UCL-compressed;
+-mode, -uid and -gid default to the siblings' mode and the parent's
+owner; mkdir -p creates missing parents. mv (EFS only) renames or moves
+an entry with its subtree; a DST that is a directory receives SRC under
+its own name, like mv.
+mark (IFS only) prints the image mark kept by some boot loaders in the
+startup header; -kind application|emergency|none, -version N or -raw W
+(whole word) set it. Only the mark and the checksum words change.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -101,7 +115,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	cmds := map[string]func([]string, *imageFlag, io.Writer, io.Writer) error{
 		"info": cmdInfo, "ls": cmdLs, "cat": cmdCat, "extract": cmdExtract,
-		"rm": cmdRm, "replace": cmdReplace, "compact": cmdCompact,
+		"rm": cmdRm, "replace": cmdReplace, "compact": cmdCompact, "mark": cmdMark,
+		"add": cmdAdd, "mkdir": cmdMkdir, "mv": cmdMv,
 	}
 	fn, ok := cmds[args[0]]
 	if !ok {
@@ -255,6 +270,7 @@ func cmdInfo(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		if s.Zero0 != 0 || s.Reserved != [3]uint32{} {
 			fmt.Fprintf(w, "  reserved:       %#x %#x %#x %#x\n", s.Zero0, s.Reserved[0], s.Reserved[1], s.Reserved[2])
 		}
+		fmt.Fprintf(w, "  mark:           %s\n", markText(*s))
 		if c, ok := img.StartupChecksum(); ok {
 			fmt.Fprintf(w, "  checksum:       %s\n", checksumText(c))
 		}
@@ -660,5 +676,104 @@ func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if info.BootFile {
 		fmt.Fprintf(stderr, "warning: %s is a boot file; executables run in place (XIP) and may depend on their address\n", path)
 	}
+	return ed.finish(image, &o, stdout)
+}
+
+// markText describes the startup image mark.
+func markText(s qnxifs.StartupHeader) string {
+	m, ok := s.Mark()
+	if !ok {
+		return "none (0)"
+	}
+	where := "offset 68"
+	if s.OldMark() {
+		where = "offset 52, old placement"
+	}
+	return fmt.Sprintf("%s [%s]", m, where)
+}
+
+func parseMarkKind(s string) (qnxifs.MarkKind, error) {
+	switch strings.ToLower(s) {
+	case "application", "app":
+		return qnxifs.MarkApplication, nil
+	case "emergency":
+		return qnxifs.MarkEmergency, nil
+	case "none", "unmarked":
+		return qnxifs.MarkUnmarked, nil
+	}
+	return 0, usageError("-kind must be application, emergency or none")
+}
+
+func cmdMark(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	var o outputFlags
+	var kind, version, raw string
+	fs, err := cmdFlags("mark", args, sel, stderr, func(fs *flag.FlagSet) {
+		o.register(fs)
+		fs.StringVar(&kind, "kind", "", "set kind: application, emergency or none")
+		fs.StringVar(&version, "version", "", "set version (low 28 bits)")
+		fs.StringVar(&raw, "raw", "", "set the whole mark word, e.g. 0x30000018")
+	})
+	if err != nil {
+		return err
+	}
+	if err := positional(fs.Args(), 1, "IMAGE"); err != nil {
+		return err
+	}
+	if raw != "" && (kind != "" || version != "") {
+		return usageError("-raw cannot be combined with -kind or -version")
+	}
+	image := fs.Arg(0)
+	l, err := load(image, sel)
+	if err != nil {
+		return err
+	}
+	if l.efs != nil {
+		return errors.New("EFS images have no startup header, so no image mark")
+	}
+	if l.img.Startup == nil {
+		return errors.New("bare imagefs has no startup header, so no image mark")
+	}
+	ed, err := newEditSession(l)
+	if err != nil {
+		return err
+	}
+	if kind == "" && version == "" && raw == "" {
+		fmt.Fprintf(stdout, "mark: %s\n", markText(*l.img.Startup))
+		return nil
+	}
+	cur, _ := ed.Mark()
+	next := cur
+	if raw != "" {
+		v, err := strconv.ParseUint(raw, 0, 32)
+		if err != nil {
+			return usageError("-raw must be a 32-bit number")
+		}
+		next = qnxifs.Mark(v)
+	} else {
+		k, v := cur.Kind(), cur.Version()
+		if kind != "" {
+			if k, err = parseMarkKind(kind); err != nil {
+				return err
+			}
+		}
+		if version != "" {
+			n, err := strconv.ParseUint(version, 0, 32)
+			if err != nil {
+				return usageError("-version must be a number")
+			}
+			v = uint32(n)
+		}
+		if next, err = qnxifs.NewMark(k, v); err != nil {
+			return err
+		}
+	}
+	if next == cur {
+		fmt.Fprintf(stdout, "mark unchanged: %s; nothing written\n", markText(*l.img.Startup))
+		return nil
+	}
+	if err := ed.SetMark(next); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "mark: %s -> %s\n", markText(*l.img.Startup), markText(*ed.Image().Startup))
 	return ed.finish(image, &o, stdout)
 }

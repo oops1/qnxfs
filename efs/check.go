@@ -13,7 +13,8 @@ var ErrInconsistent = errors.New("efs: image fails consistency check")
 // Every header has a valid ECC and text inside its unit; LAST is
 // set on the final header of each unit only; text ranges do not
 // overlap; the free gap of each data unit is erased; nothing is
-// omitted, bad or orphaned; no data extent belongs to two entries.
+// omitted, bad or orphaned; no data extent belongs to two entries;
+// no two live entries share a path or a `first` pointer.
 func (img *Image) Check() error {
 	fail := func(f string, a ...any) error {
 		return fmt.Errorf("%w: %s", ErrInconsistent, fmt.Sprintf(f, a...))
@@ -64,8 +65,18 @@ func (img *Image) Check() error {
 		return fail("%d bad and %d orphan extents", st.BadExtents, st.OrphanExtents)
 	}
 	owner := map[ExtPtr]string{}
+	paths := map[string]bool{}
+	firsts := map[ExtPtr]string{}
 	for i := range img.Entries {
 		e := &img.Entries[i]
+		if paths[e.Path] {
+			return fail("duplicate entry /%s", e.Path)
+		}
+		paths[e.Path] = true
+		if o, dup := firsts[e.First]; dup && !e.First.IsNull() {
+			return fail("/%s and /%s share their first extent", o, e.Path)
+		}
+		firsts[e.First] = e.Path
 		for _, x := range e.Extents {
 			if o, dup := owner[x.Ptr]; dup {
 				return fail("extent %s shared by /%s and /%s", x.Ptr, o, e.Path)

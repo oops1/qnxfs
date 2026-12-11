@@ -558,6 +558,14 @@ func (a *App) cellCtx(bridge plainCtx) plainCtx {
 
 // chipWarn: chips drawn in the warning colour.
 func chipWarn(part string) bool {
-	bad := strings.SplitN(T("st.eccBad"), "%", 2)[0]
-	return part == T("st.modified") || part == T("st.checkBad") || part == T("st.readOnly") || strings.HasPrefix(part, bad)
+	ecc := strings.HasPrefix(part, "ECC") && part != T("st.eccOK") && part != T("st.eccNone")
+	return part == T("st.modified") || part == T("st.checkBad") || part == T("st.readOnly") || ecc
+}
+
+// dockInset — inset fixed height h, docked at d.
+func dockInset(child widget.Widget, d widget.DockSide, w, h, l, t, r, b int) *inset {
+	in := newInset(child, l, t, r, b)
+	in.SetDock(d)
+	in.SetBounds(image.Rect(0, 0, w, h))
+	return in
 }

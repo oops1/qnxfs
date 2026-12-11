@@ -334,6 +334,106 @@ func TestCLIReservedStartupField(t *testing.T) {
 	if out, errs, code = runCLI(t, "cat", image, "etc/hosts"); code != 0 || out != "127.0.0.1 r\n" {
 		t.Fatalf("cat: %q %s", out, errs)
 	}
+	if !strings.Contains(out2(t, "info", image), "mark:           emergency, version 26 (0x3000001a) [offset 52, old placement]") {
+		t.Fatal("info mark line")
+	}
+}
+
+func out2(t *testing.T, args ...string) string {
+	t.Helper()
+	out, errs, code := runCLI(t, args...)
+	if code != 0 {
+		t.Fatalf("%v: code %d: %s", args, code, errs)
+	}
+	return out
+}
+
+// markImage writes a startup image with a valid startup checksum.
+func markImage(t *testing.T, mark uint32) (string, []byte) {
+	t.Helper()
+	data := bootImage(buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "etc", mode: 0o040755},
+		{path: "etc/hosts", mode: 0o100644, data: []byte("127.0.0.1 m\n")},
+	}))
+	le.PutUint32(data[52:], mark)
+	le.PutUint32(data[32:], 260)
+	data = append(data[:260], data[256:]...)
+	le.PutUint32(data[36:], uint32(len(data)))
+	le.PutUint32(data[256:], qnxifs.ChecksumRegion(data[:256], qnxifs.LittleEndian))
+	image := filepath.Join(t.TempDir(), "m.ifs")
+	if err := os.WriteFile(image, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return image, data
+}
+
+func TestCLIMark(t *testing.T) {
+	image, data := markImage(t, 0x3000001a)
+	if out := out2(t, "mark", image); out != "mark: emergency, version 26 (0x3000001a) [offset 52, old placement]\n" {
+		t.Fatalf("print: %q", out)
+	}
+	dst := image + ".out"
+	out2(t, "mark", "-kind", "application", "-o", dst, image)
+	got := mustRead(t, dst)
+	img, err := qnxifs.Parse(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := img.Startup.Mark(); m != 0x1000001a {
+		t.Fatalf("kind: %v", m)
+	}
+	if c, ok := img.StartupChecksum(); !ok || !c.Valid() {
+		t.Fatal("startup checksum")
+	}
+	for i := range data {
+		if data[i] != got[i] && (i < 52 || i >= 56) && (i < 256 || i >= 260) {
+			t.Fatalf("byte %#x changed", i)
+		}
+	}
+
+	out2(t, "mark", "-version", "2156", "-no-backup", dst)
+	if m, _ := mustParseBoot(t, dst).Startup.Mark(); m != 0x1000086c {
+		t.Fatalf("version: %v", m)
+	}
+	out2(t, "mark", "-raw", "0x30000018", "-no-backup", dst)
+	if m, _ := mustParseBoot(t, dst).Startup.Mark(); m != 0x30000018 {
+		t.Fatalf("raw: %v", m)
+	}
+	out2(t, "mark", "-kind", "none", "-version", "0", "-no-backup", dst)
+	if _, ok := mustParseBoot(t, dst).Startup.Mark(); ok {
+		t.Fatal("none kept a mark")
+	}
+	if out := out2(t, "mark", "-kind", "none", dst); !strings.Contains(out, "nothing written") {
+		t.Fatalf("unchanged: %q", out)
+	}
+
+	if _, _, code := runCLI(t, "mark", "-raw", "1", "-kind", "emergency", dst); code != 2 {
+		t.Fatal("-raw with -kind accepted")
+	}
+	if _, _, code := runCLI(t, "mark", "-kind", "boot", dst); code != 2 {
+		t.Fatal("bad kind accepted")
+	}
+	if _, _, code := runCLI(t, "mark", "-version", "0x10000000", dst); code != 1 {
+		t.Fatal("version overflow accepted")
+	}
+	_, bare := testImage(t)
+	if _, errs, code := runCLI(t, "mark", bare); code != 1 || !strings.Contains(errs, "no startup header") {
+		t.Fatalf("bare: %d %s", code, errs)
+	}
+	_, efsImage := efsFile(t)
+	if _, errs, code := runCLI(t, "mark", efsImage); code != 1 || !strings.Contains(errs, "EFS images have no startup header") {
+		t.Fatalf("efs: %d %s", code, errs)
+	}
+}
+
+func mustParseBoot(t *testing.T, p string) *qnxifs.Image {
+	t.Helper()
+	img, err := qnxifs.Parse(mustRead(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
 }
 
 func mustRead(t *testing.T, p string) []byte {

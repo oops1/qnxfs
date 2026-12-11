@@ -26,7 +26,7 @@ Tested on real-world automotive QNX 6.x images (LZO and UCL).
 - Data that follows the image in the file is never shifted: the image may grow only into the padding after it (`ErrNoSpace` otherwise), see `Slack`.
 - Multi-image containers (for example a flash dump with a main and a backup boot image): `ScanImages`, `OpenEditorAt`.
 - LZO1X and UCL NRV2B encoders in pure Go, usable on their own.
-- Package `efs`: units, boot info, extents, directory tree, supersede chains, inflator LZO/UCL compressed files. Verified on real-world images of two platforms (alignment 4 and 64, with and without header ECC, UCL-compressed files); deleted and superseded entries and LZO files are covered by synthetic tests only. `efs.OpenEditor`: delete, any-size replace and compaction, header ECC computed and verified.
+- Package `efs`: units, boot info, extents, directory tree, supersede chains, inflator LZO/UCL compressed files. Verified on real-world images of two platforms (alignment 4 and 64, with and without header ECC, UCL-compressed files); deleted and superseded entries and LZO files are covered by synthetic tests only. `efs.OpenEditor`: delete, any-size replace, adding files, directories and symbolic links, rename and move, and compaction; header ECC computed and verified.
 
 ## Install
 
@@ -141,6 +141,11 @@ if err != nil {
 fmt.Println(info.OldSize, "->", info.NewSize, "new extents:", info.NewExtents, "units:", info.UnitsTouched)
 err = ed.Delete("etc/old.conf")    // file, link, device or empty directory
 n, err := ed.DeleteTree("opt/demo") // recursive
+_, err = ed.MkdirAll("opt/tools", nil)                                          // missing parents too
+_, err = ed.AddFile("opt/tools/run.sh", script, &efs.NewAttrs{Mode: 0o755, Mtime: t}) // ErrExists, ErrBadName, ErrNotDir
+_, err = ed.AddSymlink("opt/tools/run", "run.sh", nil)
+_, err = ed.Rename("opt/tools/run.sh", "start.sh")   // same directory
+_, err = ed.Move("opt/tools", "usr/tools")            // with the subtree; ErrExists, ErrInvalidMove
 fmt.Println(ed.Free(), "bytes free,", ed.Reclaimable(), "more after ed.Compact()")
 os.WriteFile("flash-new.efs", ed.Bytes(), 0o644)
 ```
@@ -154,11 +159,15 @@ The output image has the length of the input and is meant to be written to flash
 - **Compact** (`ed.Compact()`, `ed.Reclaimable()`) regains the space of deleted, shrunk and superseded extents, unit by unit, as the driver's reclaim would leave a unit (without moving it to the spare unit). Logical unit numbers, unit headers and every live header index stay; live text is repacked downwards in its original order and alignment, the moved headers get a new text offset (and ECC byte 12), the regained area is erased (0xFF). A stale header that a directory walk still passes through (a deleted dirent whose `next` links live siblings, an old version with a `super` pointer) keeps its status and pointers but owns no text (size 0). Other stale headers become deleted slots with size 0 and no pointers, or are erased when they follow the last kept header; LAST moves to the new final header. Units with nothing to regain stay byte-identical; a pristine mkefs image is left unchanged. Every file is read back and compared before the result is accepted. `Replace` compacts by itself when the content fits only after compaction (`ReplaceInfo.Compacted`); `ErrNoSpace` reports needed, free and reclaimable bytes.
 - Growth and delete only clear bits (as programming flash does). Shrinking rewrites an already programmed size and `next` pointer and erases the tail; flash could not do that without an erase, but the result looks like a fresh mkefs image.
 - Every edit is all-or-nothing: the result is re-parsed, must pass `Check()` and must list the same entries (except the edited ones) with the same extents.
+- `ed.Batch(fn)` runs many edits as one: inside `fn` the methods work as usual and see each other's results, but the whole-image verification runs once at the end (`Check()`, every untouched entry identical to its state before the batch including content, every written entry holding what its last operation wrote, only cleared bits unless something was rewritten or compacted). If `fn` returns an error or the verification fails, the editor returns to its state before the batch; a failed operation inside `fn` alone undoes nothing. A nested `Batch` just runs its `fn`. Adding 550 small entries to an image with 3700 entries takes about 0.6 s in a batch and 5.4 s one by one. `qnxfs add -r` uses a batch.
 - Unit headers, their MD5, ages and erase counters are never touched (the MD5 does not depend on unit content).
 - Files with superseded or split extents and XIP extents are refused for resizing (`ErrUnsupportedLayout`); `ReplaceSameSize` still works for them.
 - A FIFO has one empty extent of the directory type as its data chain (mkefs writes it so); it is read as an empty node and deleted like a file.
+- **Adding** (`AddFile`, `Mkdir`, `MkdirAll`, `AddSymlink`) writes what mkefs writes: a dirent extent (directory type; record size 8, `moves` 0, name length with the NUL, `first`, the name padded to 4 bytes, then the 20-byte stat with mode, uid, gid, mtime, ctime) followed by the data. A file's data is a chain of file extents, an empty file gets one empty file extent, a new directory gets one empty directory-type extent as `first` (as mkefs writes an empty directory), a link's target is stored as file data without a NUL. Extents go into free unit gaps like growth in `Replace` (dirent first, then the data, lowest logical unit first, the image's own extent size, spare slot, alignment and ECC convention). The new entry is linked at the end of the parent's sibling chain: the erased `next` of the newest version of the last sibling is programmed (a deleted last sibling and a placeholder count as siblings), or `first` of the parent's dirent when it is erased. Adding therefore only clears bits, which is verified on every add. A tail whose `next` is not erased (or whose ECC byte for it is not 0xFF) is refused with `ErrUnsupportedLayout`. Names: 1..254 bytes, no `/`, no NUL, not `.` or `..` (`ErrBadName`); a live entry with the same name gives `ErrExists` (a deleted one does not); the parent must be a directory (`ErrNotDir`). Defaults for zero `NewAttrs` fields: mode from the most common permissions of same-kind siblings, else the parent's for a directory, else 0644 / 0755 / 0777 for a file / directory / link; uid, gid, mtime and ctime from the parent directory (the library never reads the clock). `NewAttrs.Compress` stores a file UCL-compressed in the inflator framing (block 8192) if that is smaller. When the entry fits only after compaction the image is compacted first (`AddInfo.Compacted`); otherwise `ErrNoSpace` reports the needed, free and reclaimable bytes. `Check()` also rejects two live entries with the same path.
+- **Rename and move** (`Rename`, `Move`; files, links, FIFOs and directories with their subtree) write one new dirent with the new name, the stored `moves` byte and stat bytes copied unchanged and the same `first` pointer, link it at the end of the destination directory's chain like an added entry, and mark only the old dirent deleted. Data extents and children are not copied: on flash nothing points from a child to its parent (a dirent holds only its name, stat and `first`), so the subtree moves with the pointer. The old dirent stays a deleted link in its sibling chain; nothing follows `first` of a deleted dirent (the walk skips it, `Compact` drops its text and keeps the header only as a link), so the shared extents belong to the new dirent alone. Only bits are cleared. A live destination gives `ErrExists`, moving the root or a directory into its own subtree `ErrInvalidMove`, the same path is a no-op. When the new dirent fits only after compaction the image is compacted first (`MoveInfo.Compacted`), otherwise `ErrNoSpace`. `Check()` also rejects two live entries with the same `first` pointer. Each move leaves one header slot behind (the old dirent as a link): 50 renames back and forth cost about 1.3-1.5 KB after compaction in the tests.
+- Deleting added entries and compacting does not give all space back: the `next` pointer of an old sibling that was programmed stays, so the deleted dirent it points to stays as a zero-size link header, and the header slots before it in its unit stay as deleted slots (10-15 slots, 350-500 bytes after adding and removing six entries on real images).
 
-**Verified only by this library's own reader and consistency checker, not on hardware - use at your own risk.** Unknowns: the ECC of the `super` pointer is inferred from the structure (real images contain only erased `super` pointers); whether the driver of an ECC-less image accepts headers with ECC (this library never mixes them) is unknown; big-endian images are assumed to use the bytes as stored; how the driver uses the reserved header slot is inferred from mkefs output; the layout after `Compact` (deleted slots of size 0 kept between live headers, links without text) is what this library's reader accepts and is assumed, not observed, to match the driver's own reclaim.
+**Verified only by this library's own reader and consistency checker, not on hardware - use at your own risk.** Unknowns: what the driver does with the `moves` byte on rename (it is 0 in every real dirent; it is copied unchanged), and whether the driver itself renames by superseding the dirent instead (never seen in real images); where the driver itself links a new entry (the tail is assumed; real chains are in mkefs order, not sorted by name); the name length limit beyond the 8-bit field; the ECC of the `super` pointer is inferred from the structure (real images contain only erased `super` pointers); whether the driver of an ECC-less image accepts headers with ECC (this library never mixes them) is unknown; big-endian images are assumed to use the bytes as stored; how the driver uses the reserved header slot is inferred from mkefs output; the layout after `Compact` (deleted slots of size 0 kept between live headers, links without text) is what this library's reader accepts and is assumed, not observed, to match the driver's own reclaim.
 
 ## Editing policy and caveats
 
@@ -195,6 +204,20 @@ out, err := ed.Bytes()                             // the whole file, other imag
 
 `ScanImages` looks for strictly valid startup headers whose `stored_size` fits in the data and continues the search from the end of each image found, so look-alike bytes inside an image are not taken for a new one. An empty result means there are no boot images (the file may be a bare `imagefs`). The editor edits any one of the images; everything before its startup header (including earlier images) and everything after it is preserved.
 
+## Image mark
+
+Some platforms' boot loaders keep an image mark - kind and version - in the reserved part of the startup header. The mark word sits at offset 68 when the u16 at offset 64 is `0x8000`, otherwise in `zero[0]` at offset 52 (the older placement). The top four bits are the kind: `0` unmarked, `1` application, `3` emergency; such a loader scans the flash and starts the first image of the kind it wants, falling back to an emergency image. The low 28 bits are kept as a version; the loader does not compare them.
+
+```go
+m, ok := img.Startup.Mark()        // ok is false for a plain image (mark 0)
+fmt.Println(m.Kind(), m.Version()) // emergency 24
+next, _ := ifs.NewMark(ifs.MarkApplication, m.Version())
+ed.SetMark(next)                   // or ed.SetMark(ifs.Mark(0x10000018))
+out, _ := ed.Bytes()
+```
+
+`SetMark` changes only the mark word; the startup checksum (if it was valid) is recomputed, and so is a whole-image checksum trailer, which in practice keeps its value. Unknown kinds and bits are preserved. Other edits keep the mark. Changing the kind changes which image the loader picks: marking the main image as emergency or the emergency one as application can make the device start a different image.
+
 ## Command-line tool
 
 ```
@@ -204,7 +227,11 @@ qnxfs cat     [-raw] IMAGE PATH          file content to stdout
 qnxfs extract IMAGE DIR                  regular files and directories into DIR
 qnxfs rm      [-r] [-o OUT] IMAGE PATH...   delete (EFS: marked deleted)
 qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file
+qnxfs mark    [-kind K] [-version N] [-raw W] [-o OUT] IMAGE   print or set the image mark (IFS only)
 qnxfs compact [-o OUT] IMAGE             regain space of deleted extents (EFS only)
+qnxfs add     [-r] [-z] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE DEST LOCAL   add a file or a tree (EFS only)
+qnxfs mkdir   [-p] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE PATH              create a directory (EFS only)
+qnxfs mv      [-o OUT] IMAGE SRC DST     rename or move an entry with its subtree (EFS only)
 ```
 
 The format is detected from the content: an EFS flash filesystem is read as EFS, anything else as IFS.
@@ -214,15 +241,19 @@ The format is detected from the content: an EFS flash filesystem is read as EFS,
 | `-format F` | all commands | `auto` (default), `ifs` or `efs`; forces the format instead of detecting it |
 | `-image N` | all commands | N-th boot image of an IFS file (1-based, default 1); accepted before the command and after it; for EFS it must be 1 |
 | `-raw` | `cat` | EFS only: write the stored bytes of a compressed file instead of the decompressed content (an error for IFS) |
-| `-r` | `rm` | remove directories with their contents |
-| `-o OUT` | `rm`, `replace`, `compact` | write the result to OUT instead of editing IMAGE in place |
-| `-no-backup` | `rm`, `replace`, `compact` | do not keep `IMAGE.bak` on in-place edits |
+| `-r` | `rm`, `add` | `rm`: remove directories with their contents; `add`: LOCAL is a directory, its files and directories are added below DEST (other entries are skipped with a message) |
+| `-p` | `mkdir` | create missing parents; an existing directory is not an error |
+| `-mode M`, `-uid N`, `-gid N` | `add`, `mkdir` | octal permission bits, owner and group of the new entries (default: like the siblings and the parent, see "Editing EFS") |
+| `-z` | `add` | store files UCL-compressed when that is smaller |
+| `-kind K`, `-version N`, `-raw W` | `mark` | set the mark kind (`application`, `emergency`, `none`; the version is kept), the version (the kind is kept) or the whole word; without them `mark` only prints |
+| `-o OUT` | `rm`, `replace`, `mark`, `compact`, `add`, `mkdir`, `mv` | write the result to OUT instead of editing IMAGE in place |
+| `-no-backup` | `rm`, `replace`, `mark`, `compact`, `add`, `mkdir`, `mv` | do not keep `IMAGE.bak` on in-place edits |
 
 Flags go before positional arguments. Without `-image`, `info` first prints one line per image found (number, offset, end, compression, `stored_size`, filler after it), then the details of the selected one, including the growth slack. Editing commands write the whole file, print the `stored_size` change, the number of reused blocks and the remaining slack; on `ErrNoSpace` nothing is written and an explanatory message is printed.
 
 Without `-o` the image is edited in place through a temporary file and a rename; the previous image stays in `IMAGE.bak`. `extract` rejects paths with `..`, absolute paths and drive letters, and skips symbolic links and devices with a message.
 
-On EFS images `rm` (`-r` for trees) and `replace` (any size) edit as described in "Editing EFS"; the output has the same length, `-o`, `IMAGE.bak` and `-no-backup` behave as for IFS. `replace` prints the old and new size, new and freed extents and touched units (same size: the extents written in place); it says when it compacted the image first. `compact` prints the units rewritten, the bytes regained and the free space before and after; with nothing to regain it writes nothing; on IFS it is an error. All three print the free and reclaimable space left. The result is re-checked before it is written. Not enough space, a directory, a symbolic link, a device or a non-empty directory without `-r` is an error (exit code 1) and nothing is written. For EFS, `info` prints the unit layout (size, data/spare/erased counts, alignment), boot revision, mountpoint, root pointer, entry counts, compressed files, stored and uncompressed bytes, space statistics, header ECC (valid, bad and without ECC), consistency check, free and reclaimable space for content, omitted entries and trailing bytes. `ls` uses the same columns as for IFS, without the offset; the size of a compressed file is its uncompressed size, followed by a `z` marker. `cat` and `extract` write decompressed content; `extract` skips symbolic links and devices with a message.
+On EFS images `rm` (`-r` for trees) and `replace` (any size) edit as described in "Editing EFS"; the output has the same length, `-o`, `IMAGE.bak` and `-no-backup` behave as for IFS. `replace` prints the old and new size, new and freed extents and touched units (same size: the extents written in place); it says when it compacted the image first. `compact` prints the units rewritten, the bytes regained and the free space before and after; with nothing to regain it writes nothing; on IFS it is an error. `add` copies a local file with its modification time (`-r`: a tree; the whole tree is added or nothing is written) and prints the new extents and units; `mkdir` creates a directory with the parent's times. `mv` works like `mv`: if DST is an existing directory, SRC goes into it under its own name, otherwise DST is the new path. All of them print the free and reclaimable space left. The result is re-checked before it is written. Not enough space, a directory, a symbolic link, a device or a non-empty directory without `-r` is an error (exit code 1) and nothing is written. For EFS, `info` prints the unit layout (size, data/spare/erased counts, alignment), boot revision, mountpoint, root pointer, entry counts, compressed files, stored and uncompressed bytes, space statistics, header ECC (valid, bad and without ECC), consistency check, free and reclaimable space for content, omitted entries and trailing bytes. `ls` uses the same columns as for IFS, without the offset; the size of a compressed file is its uncompressed size, followed by a `z` marker. `cat` and `extract` write decompressed content; `extract` skips symbolic links and devices with a message.
 
 Git Bash on Windows: MSYS turns arguments like `/etc/hosts` into a Windows path (`C:/Program Files/Git/etc/hosts`). Write entry paths without the leading slash: `etc/hosts`.
 
@@ -241,7 +272,7 @@ go test ./...
 ```
 
 The tests are self-contained: synthetic images are built in code (both byte orders, bare imagefs, uncompressed boot image, zlib, gzip, LZO, UCL); no network or external files are needed. Fuzz targets exist for the LZO and UCL decoders.
-EFS images are built synthetically too (units, extents, supersede chains, LZO and UCL inflator files); edits are checked against an in-memory model with random operations, byte changes against the input, and the header ECC against real header vectors; images without ECC, alignment 4, FIFO nodes and UCL recompression are covered as well.
+EFS images are built synthetically too (units, extents, supersede chains, LZO and UCL inflator files); edits are checked against an in-memory model with random operations, byte changes against the input, and the header ECC against real header vectors; images without ECC, alignment 4, FIFO nodes, UCL recompression and adding entries (including a 320-operation random run per layout) are covered as well.
 
 The GUI module has its own `go.mod` (with a `replace` to the repository root); test it from `cmd/ifsmanager`:
 
@@ -258,7 +289,7 @@ The project is inspired by [jtang613/qnx_dumpers](https://github.com/jtang613/qn
 
 ## Roadmap
 
-EFS: adding files, renaming, moving extents between units (a full reclaim through the spare unit) and recompressing inflator files are not implemented.
+EFS: moving extents between units (a full reclaim through the spare unit), devices and FIFOs as new entries and LZO recompression are not implemented.
 
 ## License
 
