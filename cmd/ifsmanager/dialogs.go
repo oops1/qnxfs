@@ -83,7 +83,14 @@ func (a *App) viewNode(n *Node) {
 	if !isText {
 		kind = T("view.hex")
 	}
-	header := DisplayPath(n.Path) + "\n" + Tf("view.header", FormatSize(len(data)), FormatMode(n.Entry.Mode), FormatHex(n.Entry.Offset), kind)
+	where := Tf("view.offset", FormatHex(n.Entry.Offset))
+	if x := a.doc.EFSEntry(n.Entry); x != nil {
+		where = Tf("view.extents", len(x.Extents), x.First)
+		if x.Compressed {
+			where += Tf("view.packed", FormatSize(x.Size))
+		}
+	}
+	header := DisplayPath(n.Path) + "\n" + Tf("view.header", FormatSize(len(data)), FormatMode(n.Entry.Mode), where, kind)
 	if note != "" {
 		header += ". " + note
 	}
@@ -106,6 +113,10 @@ type propRow struct{ Name, Value string }
 // cmdProperties показывает свойства образа.
 func (a *App) cmdProperties() {
 	if !a.needDoc() {
+		return
+	}
+	if a.isEFS() {
+		a.efsProperties()
 		return
 	}
 	img := a.doc.Image()
@@ -276,10 +287,13 @@ func (a *App) entryProperties(n *Node) {
 		a.showProps(Tf("eprops.title", n.Name), rows)
 		return
 	}
+	x := a.doc.EFSEntry(e)
 	switch e.Kind {
 	case qnxifs.KindFile:
 		add(T("p.size"), Tf("bytes", FormatSize(e.Size))+" ("+HumanSize(e.Size)+")")
-		add(T("p.dataOffset"), FormatHex(e.Offset))
+		if x == nil {
+			add(T("p.dataOffset"), FormatHex(e.Offset))
+		}
 	case qnxifs.KindDir:
 		add(T("p.children"), len(n.Children))
 	case qnxifs.KindSymlink:
@@ -290,7 +304,13 @@ func (a *App) entryProperties(n *Node) {
 	add(T("p.mode"), FormatMode(e.Mode))
 	add(T("p.owner"), fmt.Sprintf("%d/%d", e.UID, e.GID))
 	add(T("p.mtime"), FormatTime(e.Mtime, a.loc))
-	add(T("p.inode"), Tf("p.inodeLine", e.Ino&inoMask, e.Ino, e.Ino>>28))
+	if x != nil {
+		add(T("p.ctime"), FormatTime(x.Ctime, a.loc))
+		sec(T("sec.efsStore"))
+		a.efsEntryRows(x, add)
+	} else {
+		add(T("p.inode"), Tf("p.inodeLine", e.Ino&inoMask, e.Ino, e.Ino>>28))
+	}
 	if e.Kind == qnxifs.KindFile {
 		sec(T("sec.content"))
 		if data, err := a.doc.ReadFile(n); err == nil {
@@ -298,7 +318,9 @@ func (a *App) entryProperties(n *Node) {
 		} else {
 			add(T("p.detected"), Tf("p.error", err.Error()))
 		}
-		add(T("p.boot"), yesNo(a.doc.IsBootFile(e)))
+		if x == nil {
+			add(T("p.boot"), yesNo(a.doc.IsBootFile(e)))
+		}
 	}
 	a.showProps(Tf("eprops.title", n.Name), rows)
 }

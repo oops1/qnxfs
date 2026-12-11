@@ -71,6 +71,9 @@ func (a *App) imageMenuItems() []widget.MenuItem {
 	if d == nil {
 		return []widget.MenuItem{{Text: T("menu.noImage"), Disabled: true}}
 	}
+	if d.IsEFS() {
+		return []widget.MenuItem{{Text: T("menu.efsImage"), Disabled: true}}
+	}
 	if len(d.Images) == 0 {
 		return []widget.MenuItem{{Text: T("menu.bareImage"), Disabled: true}}
 	}

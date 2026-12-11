@@ -223,7 +223,7 @@ func TestThemeAndLanguageSwitch(t *testing.T) {
 	if a.cols[0].col.Header() != "Name" || a.tbItems[0].btn.Text != "Open" || !strings.Contains(a.infoLbl.Text(), "entries") {
 		t.Errorf("перевод: %q %q", a.cols[0].col.Header(), a.tbItems[0].btn.Text)
 	}
-	if items := a.menu.Items(); len(items) != 5 || items[0].Text != "File" {
+	if items := a.menu.Items(); len(items) != 6 || items[0].Text != "File" {
 		t.Errorf("меню: %+v", items)
 	}
 	if b := a.menu.Bounds(); b.Dy() != 28 {

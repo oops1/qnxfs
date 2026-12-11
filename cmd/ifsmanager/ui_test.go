@@ -17,7 +17,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 // Кадры без окна: файлы есть и не однотонные.
 func TestShots(t *testing.T) {
 	dir := t.TempDir()
-	frames, err := RunShots(dir, "", 0, ThemeLight, LangRU, quiet)
+	frames, err := RunShots(dir, "", 0, FormatAuto, ThemeLight, LangRU, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

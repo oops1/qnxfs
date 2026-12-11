@@ -2,7 +2,7 @@
 
 # IFS Manager
 
-A file manager for QNX IFS images built on [headless-gui](https://github.com/oops1/headless-gui) v4. It is a separate Go module (`github.com/oops1/qnxfs/cmd/ifsmanager`) that uses the [`ifs`](../../README.md) library from this repository.
+A file manager for QNX IFS and EFS images built on [headless-gui](https://github.com/oops1/headless-gui) v4. It is a separate Go module (`github.com/oops1/qnxfs/cmd/ifsmanager`) that uses the [`ifs`](../../ifs) and [`efs`](../../efs) libraries from this repository.
 
 ![IFS Manager, light theme](../../docs/img/manager-light.png)
 
@@ -17,22 +17,25 @@ A file manager for QNX IFS images built on [headless-gui](https://github.com/oop
 - Free space before the next image is shown in the status bar. If an edit does not fit, the application warns immediately and saving is refused.
 - "Image properties": startup and imagefs headers, checksums, list of the images in the file.
 - "File properties": type, inode with and without flag bits, recognized content (ELF: bitness, architecture, kind; script: the `#!` line).
+- EFS images (QNX flash filesystem) open read-only: tree, viewer, extraction, properties. Compressed files (inflator format, LZO or UCL) are decompressed for viewing and extraction. Save, replace and delete are not available for EFS.
+- For EFS the list shows the extent count and the first extent "unit:index" instead of offset and inode; compressed files are marked "compressed" in the type. EFS "Image properties": boot record, erase unit summary (data, spare, erased, erase counters), used and free space, extents, skipped entries. EFS "File properties": ctime, stored and uncompressed size, compression kind, extents.
 - Themes: system, light, dark. The system theme follows the Windows setting live.
 - Languages: Russian and English, switched without restart ("View -> Language").
 
 ## Running
 
 ```
-ifsmanager [-lang ru|en] [-theme system|light|dark] [-image N] [-log-level L] [-shot DIR] [image.ifs]
+ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-image N] [-log-level L] [-shot DIR] [image]
 ```
 
 | Flag | Meaning |
 |---|---|
 | `-lang` | UI language; default from settings, otherwise the OS language |
 | `-theme` | theme; default from settings, otherwise `system` |
+| `-format` | image format: `auto` (default: EFS is recognized by its signature, otherwise IFS), `ifs`, `efs` |
 | `-image N` | which image to open in a multi-image file (1-based) |
 | `-log-level` | `debug`, `info`, `warn`, `error` |
-| `-shot DIR` | render frames to PNG without a window and exit (without a file: on a demo image) |
+| `-shot DIR` | render frames to PNG without a window and exit (without a file: on a demo image; with `-format efs`: on a demo EFS image) |
 
 `-lang` and `-theme` apply to one run and are not written to the settings.
 
@@ -45,7 +48,7 @@ ifsmanager [-lang ru|en] [-theme system|light|dark] [-image N] [-log-level L] [-
 | Enter | open a directory or view a file |
 | Backspace | one level up |
 | Ctrl+E / Ctrl+Shift+E | extract the file / extract everything |
-| Ctrl+R | replace the file content |
+| Ctrl+R | replace the file content (not for EFS) |
 | Del | delete the entry |
 | Alt+Enter | properties of the selected entry |
 | Ctrl+I | image properties |
