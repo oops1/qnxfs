@@ -95,6 +95,8 @@ type StartupHeader struct {
 	Flags1       uint8     // raw flags1 byte
 	Zero0        uint16    // raw u16 at offset 50
 	Reserved     [3]uint32 // raw zero[3] at offset 52
+	MarkOffset   int       // offset of the image mark word
+	MarkRaw      uint32    // raw image mark, 0 when unmarked
 }
 
 // headerCheck selects startup header validation strictness.
@@ -233,5 +235,7 @@ func parseStartupHeader(data []byte, offset int, mode headerCheck) (StartupHeade
 	for i := range h.Reserved {
 		h.Reserved[i] = o.Uint32(b[52+4*i:])
 	}
+	h.MarkOffset = markOffset(b, headerSize, o)
+	h.MarkRaw = o.Uint32(b[h.MarkOffset:])
 	return h, nil
 }
