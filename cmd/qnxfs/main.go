@@ -23,6 +23,7 @@ const usage = `usage:
   qnxfs [-format F] [-image N] extract [-image N] IMAGE DIR
   qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
   qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
+  qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
 filesystems are detected by content, anything else is read as IFS).
@@ -31,7 +32,8 @@ an EFS file holds one filesystem, so N must be 1.
 -raw (cat, EFS only) writes stored bytes instead of decompressed content.
 EFS edits keep the file length: replace refills the file's extents
 and appends new ones in free unit space (compressed files are stored
-uncompressed); rm marks extents deleted. Space is not reclaimed.
+uncompressed); rm marks extents deleted. compact (EFS only) repacks
+units to regain that space; replace compacts by itself when needed.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -99,7 +101,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	cmds := map[string]func([]string, *imageFlag, io.Writer, io.Writer) error{
 		"info": cmdInfo, "ls": cmdLs, "cat": cmdCat, "extract": cmdExtract,
-		"rm": cmdRm, "replace": cmdReplace,
+		"rm": cmdRm, "replace": cmdReplace, "compact": cmdCompact,
 	}
 	fn, ok := cmds[args[0]]
 	if !ok {

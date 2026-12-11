@@ -31,6 +31,8 @@ type ReplaceInfo struct {
 	NewExtents       int
 	FreedExtents     int
 	UnitsTouched     []int // physical unit indices
+	Compacted        bool  // image compacted first
+	Reclaimed        int   // bytes regained by that
 }
 
 // chainExt is one extent of a data chain.
@@ -244,6 +246,10 @@ func slotPtr(img *Image, s slot) ExtPtr {
 // are stored uncompressed. Directory entries are not changed,
 // except programming `first` of a file that had no extents.
 func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
+	return ed.replace(path, content, true)
+}
+
+func (ed *Editor) replace(path string, content []byte, mayCompact bool) (ReplaceInfo, error) {
 	img := ed.img
 	e, ok := lookup(img, path)
 	if !ok {
@@ -280,8 +286,14 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 	if need := len(content) - stored; need > 0 {
 		var got int
 		if slots, got = img.plan(need); got < need {
-			_, free := img.plan(math.MaxInt)
-			return ReplaceInfo{}, fmt.Errorf("%w: %s needs %d more bytes, %d available", ErrNoSpace, path, need, free)
+			free, rec := img.Free(), 0
+			if mayCompact {
+				rec = img.Reclaimable()
+			}
+			if need <= free+rec {
+				return ed.compactThenReplace(path, content)
+			}
+			return ReplaceInfo{}, fmt.Errorf("%w: %s needs %d more bytes, %d free, %d reclaimable", ErrNoSpace, path, need, free, rec)
 		}
 	}
 	w := &hdrw{img, slices.Clone(ed.data)}
@@ -333,6 +345,22 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 	}
 	info.UnitsTouched = img.diffUnits(img.data, ed.data)
 	return info, nil
+}
+
+// compactThenReplace compacts, then replaces; all or nothing.
+func (ed *Editor) compactThenReplace(path string, content []byte) (ReplaceInfo, error) {
+	data, img, dirty := ed.data, ed.img, ed.dirty
+	ci, err := ed.Compact()
+	if err == nil {
+		var info ReplaceInfo
+		if info, err = ed.replace(path, content, false); err == nil {
+			info.Compacted, info.Reclaimed = true, ci.Reclaimed
+			info.UnitsTouched = img.diffUnits(data, ed.data)
+			return info, nil
+		}
+	}
+	ed.data, ed.img, ed.dirty = data, img, dirty
+	return ReplaceInfo{}, err
 }
 
 // setFirst programs `first` of a dirent that had none.

@@ -34,7 +34,7 @@ func saveEFS(ed *efs.Editor, image string, o *outputFlags, stdout io.Writer) err
 	if err != nil {
 		return fmt.Errorf("result fails verification: %w; nothing written", err)
 	}
-	fmt.Fprintf(stdout, "free space for file content: %d bytes\n", ed.Free())
+	fmt.Fprintf(stdout, "free space for file content: %d bytes, reclaimable by compact: %d\n", ed.Free(), ed.Reclaimable())
 	return o.save(image, data, stdout)
 }
 
@@ -53,10 +53,13 @@ func replaceEFS(l *loaded, image, path string, content []byte, o *outputFlags, s
 	}
 	info, err := ed.Replace(path, content)
 	if errors.Is(err, efs.ErrNoSpace) {
-		return fmt.Errorf("%w; space of deleted files is not reclaimed; nothing written", err)
+		return fmt.Errorf("%w; nothing written", err)
 	}
 	if err != nil {
 		return fmt.Errorf("%w; nothing written", err)
+	}
+	if info.Compacted {
+		fmt.Fprintf(stdout, "compacted the image first: %d bytes regained\n", info.Reclaimed)
 	}
 	if info.InPlace {
 		fmt.Fprintf(stdout, "replaced /%s in place (%d bytes, %d extents: %s)\n", e.Path, e.Size, len(e.Extents), ptrList(e.Extents))
@@ -148,7 +151,7 @@ func infoEFS(w io.Writer, img *efs.Image) {
 		check = err.Error()
 	}
 	fmt.Fprintf(w, "consistency:      %s\n", check)
-	fmt.Fprintf(w, "free for content: %d bytes\n", img.Free())
+	fmt.Fprintf(w, "free for content: %d bytes, reclaimable %d\n", img.Free(), img.Reclaimable())
 	fmt.Fprintf(w, "omitted dirents:  %d\n", len(img.Omitted))
 	for i, o := range img.Omitted {
 		if i == 10 {
@@ -269,4 +272,38 @@ func extractEFS(stdout, stderr io.Writer, img *efs.Image, dir string) error {
 	}
 	fmt.Fprintf(stdout, "extracted %d files to %s, skipped %d entries\n", files, dir, skipped)
 	return nil
+}
+
+func cmdCompact(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	var o outputFlags
+	fs, err := cmdFlags("compact", args, sel, stderr, o.register)
+	if err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usageError("expected IMAGE")
+	}
+	image := fs.Arg(0)
+	l, err := load(image, sel)
+	if err != nil {
+		return err
+	}
+	if l.efs == nil {
+		return errors.New("compact applies to EFS images only; IFS edits leave no space to reclaim")
+	}
+	ed, err := openEFSEditor(l)
+	if err != nil {
+		return err
+	}
+	info, err := ed.Compact()
+	if err != nil {
+		return fmt.Errorf("%w; nothing written", err)
+	}
+	if len(info.Units) == 0 {
+		fmt.Fprintln(stdout, "nothing to compact; nothing written")
+		return nil
+	}
+	fmt.Fprintf(stdout, "compacted %d units %v: %d bytes regained, %d header slots freed; free for content %d -> %d bytes\n",
+		len(info.Units), info.Units, info.Reclaimed, info.HeadersFreed, info.FreeBefore, info.FreeAfter)
+	return saveEFS(ed, image, &o, stdout)
 }
