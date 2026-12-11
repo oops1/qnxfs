@@ -58,6 +58,23 @@ func Icon(name string, size int, fg color.RGBA) image.Image {
 	return doc.RasterizeCached(size, size, fg, false)
 }
 
+// DimIcon — бледный серый значок недоступной кнопки.
+func DimIcon(name string, size int, fg color.RGBA) image.Image {
+	src := Icon(name, size, fg)
+	b := src.Bounds()
+	out := image.NewNRGBA(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, al := src.At(x, y).RGBA()
+			if al == 0 {
+				continue
+			}
+			out.SetNRGBA(x, y, color.NRGBA{fg.R, fg.G, fg.B, uint8(al >> 8 * 2 / 5)})
+		}
+	}
+	return out
+}
+
 // IconNames — все значки набора.
 func IconNames() []string {
 	ents, _ := iconFS.ReadDir("icons")
@@ -123,22 +140,27 @@ func Classify(n *Node, head []byte, boot bool) FileClass {
 		return FileClass{IconScript, "type.script"}
 	case textExts[ext] || IsTextHead(head):
 		return FileClass{IconText, "type.text"}
-	case exe:
+	case exe && !isDataMagic(head):
 		return FileClass{IconExec, "type.exec"}
 	}
 	return FileClass{IconFile, "kind.file"}
 }
 
+var dataMagics = []string{"RIFF", "\x89PNG", "\xff\xd8\xff", "GIF8", "PK\x03\x04", "\x1f\x8b", "BM", "ID3", "OggS", "fLaC", "%PDF"}
+
+// isDataMagic — начало известного формата данных, не программы.
+func isDataMagic(head []byte) bool {
+	for _, m := range dataMagics {
+		if bytes.HasPrefix(head, []byte(m)) {
+			return true
+		}
+	}
+	return false
+}
+
 // headOf — первые байты файла записи.
 func headOf(d *Document, n *Node) []byte {
-	if n.Entry == nil || n.Entry.Kind != qnxifs.KindFile {
-		return nil
-	}
-	b, ok := d.Image().FileBytes(n.Entry)
-	if !ok {
-		return nil
-	}
-	return b[:min(len(b), 512)]
+	return d.Head(n.Entry)
 }
 
 func elfOrder(h []byte) binary.ByteOrder {

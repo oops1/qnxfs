@@ -12,19 +12,25 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/oops1/qnxfs/efs"
 	qnxifs "github.com/oops1/qnxfs/ifs"
 )
 
 const usage = `usage:
-  qnxfs [-image N] info    [-image N] IMAGE
-  qnxfs [-image N] ls      [-image N] IMAGE
-  qnxfs [-image N] cat     [-image N] IMAGE PATH
-  qnxfs [-image N] extract [-image N] IMAGE DIR
-  qnxfs [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
-  qnxfs [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
+  qnxfs [-format F] [-image N] info    [-image N] IMAGE
+  qnxfs [-format F] [-image N] ls      [-image N] IMAGE
+  qnxfs [-format F] [-image N] cat     [-image N] [-raw] IMAGE PATH
+  qnxfs [-format F] [-image N] extract [-image N] IMAGE DIR
+  qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
+  qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
 
--image N selects the N-th bootable image of the file (default 1);
-edits write the whole file back. Flags go before positional arguments.
+-format auto|ifs|efs selects the image format (default auto: EFS flash
+filesystems are detected by content, anything else is read as IFS).
+-image N selects the N-th bootable image of an IFS file (default 1);
+an EFS file holds one filesystem, so N must be 1.
+-raw (cat, EFS only) writes stored bytes instead of decompressed content.
+EFS images are read-only: rm and replace refuse to run on them.
+IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
 
@@ -34,8 +40,28 @@ func main() {
 
 // imageFlag is the 1-based image index and whether it was given.
 type imageFlag struct {
-	n   int
-	set bool
+	n      int
+	set    bool
+	format string
+}
+
+// formatFlag is the -format value stored in an imageFlag.
+type formatFlag struct{ f *imageFlag }
+
+func (v formatFlag) String() string {
+	if v.f == nil || v.f.format == "" {
+		return "auto"
+	}
+	return v.f.format
+}
+
+func (v formatFlag) Set(s string) error {
+	switch s {
+	case "auto", "ifs", "efs":
+		v.f.format = s
+		return nil
+	}
+	return errors.New("must be auto, ifs or efs")
 }
 
 func (f *imageFlag) String() string {
@@ -56,9 +82,10 @@ func (f *imageFlag) Set(s string) error {
 
 // run executes one command and returns the exit code.
 func run(args []string, stdout, stderr io.Writer) int {
-	sel := &imageFlag{n: 1}
+	sel := &imageFlag{n: 1, format: "auto"}
 	global := newFlags("qnxfs", stderr)
 	global.Var(sel, "image", "bootable image number, 1-based")
+	global.Var(formatFlag{sel}, "format", "image format: auto, ifs or efs")
 	if err := global.Parse(args); err != nil {
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -103,6 +130,7 @@ func newFlags(name string, stderr io.Writer) *flag.FlagSet {
 func cmdFlags(name string, args []string, sel *imageFlag, stderr io.Writer, extra func(*flag.FlagSet)) (*flag.FlagSet, error) {
 	fs := newFlags(name, stderr)
 	fs.Var(sel, "image", "bootable image number, 1-based")
+	fs.Var(formatFlag{sel}, "format", "image format: auto, ifs or efs")
 	if extra != nil {
 		extra(fs)
 	}
@@ -118,6 +146,7 @@ type loaded struct {
 	locs  []qnxifs.ImageLocation
 	index int // 0-based into locs; -1 when bare
 	img   *qnxifs.Image
+	efs   *efs.Image // set for EFS files
 }
 
 // load reads a file and parses the selected image.
@@ -127,6 +156,15 @@ func load(path string, sel *imageFlag) (*loaded, error) {
 		return nil, err
 	}
 	l := &loaded{data: data, index: -1}
+	if sel.format == "efs" || sel.format != "ifs" && efs.Detect(data) {
+		if sel.n != 1 {
+			return nil, errors.New("-image applies to IFS files only; an EFS file holds one filesystem")
+		}
+		if l.efs, err = efs.Parse(data); err != nil {
+			return nil, fmt.Errorf("EFS: %w", err)
+		}
+		return l, nil
+	}
 	if !bytes.HasPrefix(data, []byte(qnxifs.ImageSignature)) {
 		l.locs = qnxifs.ScanImages(data)
 	}
@@ -190,6 +228,10 @@ func cmdInfo(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	l, err := load(fs.Arg(0), sel)
 	if err != nil {
 		return err
+	}
+	if l.efs != nil {
+		infoEFS(stdout, l.efs)
+		return nil
 	}
 	w := stdout
 	if !sel.set && len(l.locs) > 0 {
@@ -258,10 +300,15 @@ func modeString(e *qnxifs.Entry) string {
 		qnxifs.KindDir: 'd', qnxifs.KindFile: '-', qnxifs.KindSymlink: 'l', qnxifs.KindChar: 'c',
 		qnxifs.KindBlock: 'b', qnxifs.KindFifo: 'p', qnxifs.KindNamed: 'n', qnxifs.KindSocket: 's',
 	}[e.Kind]
+	return modeText(t, e.Mode)
+}
+
+// modeText renders a type letter and permission bits.
+func modeText(t byte, mode uint32) string {
 	b := []byte{t}
 	const rwx = "rwxrwxrwx"
 	for i := 0; i < 9; i++ {
-		if e.Mode&(1<<(8-i)) != 0 {
+		if mode&(1<<(8-i)) != 0 {
 			b = append(b, rwx[i])
 		} else {
 			b = append(b, '-')
@@ -282,6 +329,10 @@ func cmdLs(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if l.efs != nil {
+		lsEFS(stdout, l.efs)
+		return nil
+	}
 	img := l.img
 	for i := range img.Entries {
 		e := &img.Entries[i]
@@ -299,7 +350,10 @@ func cmdLs(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 }
 
 func cmdCat(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
-	fs, err := cmdFlags("cat", args, sel, stderr, nil)
+	var raw bool
+	fs, err := cmdFlags("cat", args, sel, stderr, func(fs *flag.FlagSet) {
+		fs.BoolVar(&raw, "raw", false, "EFS only: write stored (compressed) bytes")
+	})
 	if err != nil {
 		return err
 	}
@@ -309,6 +363,12 @@ func cmdCat(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	l, err := load(fs.Arg(0), sel)
 	if err != nil {
 		return err
+	}
+	if l.efs != nil {
+		return catEFS(stdout, l.efs, fs.Arg(1), raw)
+	}
+	if raw {
+		return errors.New("-raw applies to EFS images only")
 	}
 	ed, err := qnxifs.NewEditor(l.img)
 	if err != nil {
@@ -362,6 +422,9 @@ func cmdExtract(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	l, err := load(fs.Arg(0), sel)
 	if err != nil {
 		return err
+	}
+	if l.efs != nil {
+		return extractEFS(stdout, stderr, l.efs, fs.Arg(1))
 	}
 	img, dir := l.img, fs.Arg(1)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -471,6 +534,9 @@ func openForEdit(image string, sel *imageFlag) (*editSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	if l.efs != nil {
+		return nil, errEFSReadOnly
+	}
 	ed, err := qnxifs.NewEditor(l.img)
 	if err != nil {
 		return nil, err
@@ -550,11 +616,11 @@ func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return usageError("expected IMAGE PATH FILE")
 	}
 	image, path := fs.Arg(0), fs.Arg(1)
-	content, err := os.ReadFile(fs.Arg(2))
+	ed, err := openForEdit(image, sel)
 	if err != nil {
 		return err
 	}
-	ed, err := openForEdit(image, sel)
+	content, err := os.ReadFile(fs.Arg(2))
 	if err != nil {
 		return err
 	}

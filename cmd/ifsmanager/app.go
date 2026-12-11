@@ -40,12 +40,14 @@ type Row struct {
 type tbItem struct {
 	btn             *widget.Button
 	icon, text, tip string
+	edit            bool // правка: недоступна для EFS
 }
 
 // colItem — колонка списка.
 type colItem struct {
 	col     datagrid.Column
 	key     string // ключ заголовка
+	efsKey  string // заголовок для EFS, если другой
 	sortKey string
 }
 
@@ -88,6 +90,7 @@ type App struct {
 	sysDark   bool // тема ОС тёмная
 	cfgPath   string
 	cfg       Config
+	Format    DocFormat // формат при открытии (-format)
 }
 
 // body — содержимое окна; принимает сброс файлов.
@@ -126,7 +129,8 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 		}
 		b.OnClick = fn
 		tb.AddChild(b)
-		a.tbItems = append(a.tbItems, tbItem{btn: b, icon: icon, text: text, tip: tip})
+		edit := icon == "save" || icon == "saveas" || icon == "replace" || icon == "delete"
+		a.tbItems = append(a.tbItems, tbItem{btn: b, icon: icon, text: text, tip: tip, edit: edit})
 	}
 	tbtn(IconFolderOpen, "tb.open", "tip.open", a.cmdOpen)
 	tbtn("save", "tb.save", "tip.save", a.cmdSave)
@@ -191,7 +195,7 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 		return []widget.MenuItem{
 			{Text: T("cmd.entryProps"), Icon: a.menuIcon("props"), OnClick: func() { a.entryProperties(n) }},
 			{Separator: true},
-			{Text: T("cmd.deleteDir"), Icon: a.menuIcon("delete"), Shortcut: "Del", OnClick: func() { a.deleteNode(n) }},
+			{Text: T("cmd.deleteDir"), Icon: a.menuIcon("delete"), Shortcut: "Del", Disabled: a.isEFS(), OnClick: func() { a.deleteNode(n) }},
 		}
 	}
 
@@ -217,29 +221,29 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	g.CanUserSortColumns = true
 	g.CanUserResizeColumns = true
 	g.RowHeight = rowHeight
-	addCol := func(c datagrid.Column, key, sortKey string, width float64) {
+	addCol := func(c datagrid.Column, key, efsKey, sortKey string, width float64) {
 		if s, ok := c.(interface{ SetSortPath(string) }); ok {
 			s.SetSortPath("Const")
 		}
 		if width == 0 {
 			c.SetWidth(datagrid.StarWidth(1))
 			if m, ok := c.(interface{ SetMinWidth(int) }); ok {
-				m.SetMinWidth(180)
+				m.SetMinWidth(150)
 			}
 		} else {
 			c.SetWidth(datagrid.PixelWidth(width))
 		}
 		g.AddColumn(c)
-		a.cols = append(a.cols, colItem{col: c, key: key, sortKey: sortKey})
+		a.cols = append(a.cols, colItem{col: c, key: key, efsKey: efsKey, sortKey: sortKey})
 	}
-	addCol(datagrid.NewTemplateColumn("", a.drawNameCell), "col.name", "name", 0)
-	addCol(datagrid.NewTextColumn("", "Type"), "col.type", "type", 120)
-	addCol(datagrid.NewTemplateColumn("", rightCell(func(r *Row) string { return r.Size })), "col.size", "size", 92)
-	addCol(datagrid.NewTextColumn("", "Mode"), "col.mode", "mode", 124)
-	addCol(datagrid.NewTextColumn("", "Owner"), "col.owner", "owner", 72)
-	addCol(datagrid.NewTextColumn("", "Mtime"), "col.mtime", "mtime", 138)
-	addCol(datagrid.NewTextColumn("", "Offset"), "col.offset", "offset", 88)
-	addCol(datagrid.NewTemplateColumn("", rightCell(func(r *Row) string { return r.Inode })), "col.inode", "ino", 82)
+	addCol(datagrid.NewTemplateColumn("", a.drawNameCell), "col.name", "", "name", 0)
+	addCol(datagrid.NewTextColumn("", "Type"), "col.type", "", "type", 120)
+	addCol(datagrid.NewTemplateColumn("", rightCell(func(r *Row) string { return r.Size }, 8)), "col.size", "", "size", 92)
+	addCol(datagrid.NewTextColumn("", "Mode"), "col.mode", "", "mode", 124)
+	addCol(datagrid.NewTextColumn("", "Owner"), "col.owner", "", "owner", 72)
+	addCol(datagrid.NewTextColumn("", "Mtime"), "col.mtime", "", "mtime", 138)
+	addCol(datagrid.NewTextColumn("", "Offset"), "col.offset", "col.extents", "offset", 88)
+	addCol(datagrid.NewTemplateColumn("", rightCell(func(r *Row) string { return r.Inode }, 22)), "col.inode", "col.first", "ino", 82)
 	g.OnSorting = func(e *datagrid.SortingEvent) {
 		for _, c := range a.cols {
 			if c.col == e.Column {
@@ -319,8 +323,8 @@ func (a *App) drawNameCell(c datagrid.CellDrawContext) {
 	c.DrawCtx.DrawTextSize(text, x, cellTextY(r), c.FontSize, c.TextColor)
 }
 
-// rightCell — ячейка с текстом по правому краю.
-func rightCell(get func(*Row) string) datagrid.CellRenderer {
+// rightCell — текст по правому краю с отступом pad.
+func rightCell(get func(*Row) string, pad int) datagrid.CellRenderer {
 	return func(c datagrid.CellDrawContext) {
 		row, ok := c.Item.(*Row)
 		if !ok {
@@ -331,9 +335,9 @@ func rightCell(get func(*Row) string) datagrid.CellRenderer {
 			return
 		}
 		r := c.Rect
-		s = datagrid.EllipsizeText(c.DrawCtx, s, r.Dx()-14, c.FontSize)
+		s = datagrid.EllipsizeText(c.DrawCtx, s, r.Dx()-6-pad, c.FontSize)
 		w := c.DrawCtx.MeasureText(s, c.FontSize)
-		c.DrawCtx.DrawTextSize(s, r.Max.X-8-w, cellTextY(r), c.FontSize, c.TextColor)
+		c.DrawCtx.DrawTextSize(s, r.Max.X-pad-w, cellTextY(r), c.FontSize, c.TextColor)
 	}
 }
 
@@ -354,9 +358,7 @@ func (a *App) applyTexts() {
 	a.upBtn.Text = T("tb.up")
 	a.upBtn.SetToolTip(T("tip.up"))
 	a.imgDD.SetToolTip(T("tip.imageSel"))
-	for _, c := range a.cols {
-		c.col.SetHeader(T(c.key))
-	}
+	a.applyHeaders()
 	a.grid.Grid.EmptyStateText = T("grid.empty")
 	a.tb.SetBounds(a.tb.Bounds())
 	a.tb.Invalidate()
@@ -365,11 +367,33 @@ func (a *App) applyTexts() {
 	a.buildMenus()
 }
 
+// applyHeaders — заголовки колонок под формат образа.
+func (a *App) applyHeaders() {
+	for _, c := range a.cols {
+		key := c.key
+		if c.efsKey != "" && a.isEFS() {
+			key = c.efsKey
+		}
+		c.col.SetHeader(T(key))
+	}
+	a.grid.Invalidate()
+}
+
+// isEFS — открыт флеш-образ (только чтение).
+func (a *App) isEFS() bool { return a.doc != nil && a.doc.IsEFS() }
+
 // applyIcons перерисовывает значки под цвет темы.
 func (a *App) applyIcons() {
 	fg := a.textColor()
+	ro := a.isEFS()
 	for _, it := range a.tbItems {
-		it.btn.Icon = Icon(it.icon, 16, fg)
+		off := it.edit && ro
+		it.btn.SetEnabled(!off)
+		if off {
+			it.btn.Icon = DimIcon(it.icon, 16, fg) // обход ENGINE_ISSUES №9
+		} else {
+			it.btn.Icon = Icon(it.icon, 16, fg)
+		}
 		it.btn.Invalidate()
 	}
 	a.upBtn.Icon = Icon("up", 16, fg)
@@ -398,18 +422,19 @@ func (a *App) refreshTreeIcons() {
 // buildMenus собирает главное меню на текущем языке.
 func (a *App) buildMenus() {
 	ic := a.menuIcon
+	ro := a.isEFS()
 	file := widget.MenuBarItem{Text: T("menu.file"), Items: []widget.MenuItem{
 		{Text: T("cmd.open"), Icon: ic(IconFolderOpen), Shortcut: "Ctrl+O", OnClick: a.cmdOpen},
-		{Text: T("cmd.save"), Icon: ic("save"), Shortcut: "Ctrl+S", OnClick: a.cmdSave},
-		{Text: T("cmd.saveAs"), Icon: ic("saveas"), Shortcut: "Ctrl+Shift+S", OnClick: a.cmdSaveAs},
+		{Text: T("cmd.save"), Icon: ic("save"), Shortcut: "Ctrl+S", Disabled: ro, OnClick: a.cmdSave},
+		{Text: T("cmd.saveAs"), Icon: ic("saveas"), Shortcut: "Ctrl+Shift+S", Disabled: ro, OnClick: a.cmdSaveAs},
 		{Separator: true},
 		{Text: T("cmd.imageProps"), Icon: ic("props"), Shortcut: "Ctrl+I", OnClick: a.cmdProperties},
 		{Separator: true},
 		{Text: T("cmd.exit"), Shortcut: "Alt+F4", OnClick: a.cmdExit},
 	}}
 	edit := widget.MenuBarItem{Text: T("menu.edit"), Items: []widget.MenuItem{
-		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", OnClick: a.cmdReplace},
-		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", OnClick: a.cmdDelete},
+		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: ro, OnClick: a.cmdReplace},
+		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: ro, OnClick: a.cmdDelete},
 		{Separator: true},
 		{Text: T("cmd.entryProps"), Icon: ic("props"), Shortcut: "Alt+Enter", OnClick: a.cmdEntryProperties},
 	}}
@@ -433,7 +458,10 @@ func (a *App) buildMenus() {
 		}},
 		{Text: T("menu.lang"), SubItems: []widget.MenuItem{langItem("lang.ru", LangRU), langItem("lang.en", LangEN)}},
 	}}
-	a.menu.SetMenus(file, edit, extract, images, view)
+	help := widget.MenuBarItem{Text: T("menu.help"), Items: []widget.MenuItem{
+		{Text: T("cmd.about"), OnClick: func() { a.mb.ShowInfo(T("about.title"), T("about.text")) }},
+	}}
+	a.menu.SetMenus(file, edit, extract, images, view, help)
 	a.fixMenuBounds()
 }
 
@@ -550,6 +578,9 @@ func (a *App) statusInfo() string {
 	if a.doc == nil {
 		return T("st.hint")
 	}
+	if a.isEFS() {
+		return a.efsStatus()
+	}
 	img := a.doc.Image()
 	comp := T("st.bare")
 	if img.Startup != nil {
@@ -585,6 +616,8 @@ func (a *App) statusInfo() string {
 func (a *App) setDoc(d *Document, dir, sel string) {
 	a.doc = d
 	a.cur = nil
+	a.applyHeaders()
+	a.applyIcons()
 	a.rebuildTree()
 	a.showDir(d.Tree.NearestExisting(dir), sel)
 	a.updateImageUI()
@@ -599,7 +632,7 @@ func (a *App) rebuildTree() {
 		text := n.Name
 		if n.Parent == nil {
 			text = "/"
-			if mp := a.doc.Image().Header.Mountpoint; mp != "" && mp != "/" {
+			if mp := a.doc.Mountpoint(); mp != "" && mp != "/" {
 				text = "/ (" + mp + ")"
 			}
 		}
@@ -653,10 +686,25 @@ func (a *App) rowFor(n *Node) *Row {
 	r.Owner = fmt.Sprintf("%d/%d", e.UID, e.GID)
 	r.Mtime = FormatTime(e.Mtime, a.loc)
 	r.Inode = fmt.Sprint(e.Ino & inoMask)
+	x := a.doc.EFSEntry(e)
+	if x == nil && e.Kind == qnxifs.KindFile {
+		r.Offset = FormatHex(e.Offset)
+	}
+	if x != nil {
+		r.Inode = ""
+		if len(x.Extents) > 0 {
+			r.Offset = fmt.Sprint(len(x.Extents))
+		}
+		if !x.First.IsNull() {
+			r.Inode = x.First.String()
+		}
+		if x.Compressed {
+			r.Type += T("row.compressed")
+		}
+	}
 	switch e.Kind {
 	case qnxifs.KindFile:
 		r.Size = FormatSize(e.Size)
-		r.Offset = FormatHex(e.Offset)
 	case qnxifs.KindDir:
 		r.Size = Tf("row.items", len(n.Children))
 	case qnxifs.KindSymlink:
@@ -691,6 +739,16 @@ func (a *App) sortNodes(nodes []*Node) {
 			return int64(e.UID)<<32 | int64(e.GID), ""
 		case "mtime":
 			return int64(e.Mtime), ""
+		}
+		if x := a.doc.EFSEntry(e); x != nil {
+			switch a.sortKey {
+			case "offset":
+				return int64(len(x.Extents)), ""
+			case "ino":
+				return int64(x.First.Logical)<<16 | int64(x.First.Index), ""
+			}
+		}
+		switch a.sortKey {
 		case "offset":
 			return int64(e.Offset), ""
 		case "ino":
@@ -821,9 +879,9 @@ func (a *App) rowMenu(item any, _ int) []widget.MenuItem {
 	return []widget.MenuItem{
 		{Text: open, Icon: ic(openIcon), Shortcut: "Enter", OnClick: func() { a.activate(r) }},
 		{Text: T("cmd.extract"), Icon: ic("extract"), Shortcut: "Ctrl+E", Disabled: !isFile, OnClick: a.cmdExtract},
-		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: !isFile, OnClick: a.cmdReplace},
+		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: !isFile || a.isEFS(), OnClick: a.cmdReplace},
 		{Separator: true},
-		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", OnClick: a.cmdDelete},
+		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: a.isEFS(), OnClick: a.cmdDelete},
 		{Separator: true},
 		{Text: T("cmd.entryProps"), Icon: ic("props"), Shortcut: "Alt+Enter", OnClick: func() { a.entryProperties(n) }},
 	}
@@ -879,6 +937,16 @@ func (a *App) needDoc() bool {
 	return true
 }
 
+// refuseRO: EFS только для чтения — сообщить и отказать.
+func (a *App) refuseRO() bool {
+	if !a.isEFS() {
+		return false
+	}
+	a.setMsg(T("msg.efsRO"))
+	a.mb.ShowInfo(appName, T("msg.efsRO"))
+	return true
+}
+
 func (a *App) showErr(what string, err error) {
 	a.log.Error(what, "err", err)
 	a.mb.ShowError(appName, what+"\n"+err.Error())
@@ -910,7 +978,7 @@ func (a *App) cmdOpen() {
 		opts := widget.FileDialogOptions{
 			Title: T("dlg.openTitle"),
 			Filters: []widget.FileFilter{
-				{Label: T("filter.ifs"), Exts: []string{".ifs", ".bin", ".img", ".raw"}},
+				{Label: T("filter.ifs"), Exts: []string{".ifs", ".efs", ".bin", ".img", ".raw"}},
 				{Label: T("filter.all"), Exts: []string{"*"}},
 			},
 		}
@@ -929,22 +997,23 @@ func (a *App) cmdOpen() {
 func (a *App) openPath(path string) {
 	idx := a.StartImage
 	a.StartImage = 0
+	format := a.Format
 	a.background(Tf("msg.opening", filepath.Base(path)), func() func() {
 		start := time.Now()
 		data, err := os.ReadFile(path)
 		var d *Document
 		if err == nil {
-			d, err = OpenDocument(path, filepath.Base(path), data, idx)
+			d, err = OpenDocumentAs(path, filepath.Base(path), data, idx, format)
 		}
 		return func() {
 			if err != nil {
 				a.showErr(Tf("err.open", filepath.Base(path)), err)
 				return
 			}
-			a.log.Info("образ открыт", "path", path, "images", len(d.Images), "active", d.Active+1,
-				"entries", len(d.Image().Entries), "took", time.Since(start))
+			a.log.Info("образ открыт", "path", path, "format", d.Format, "images", len(d.Images), "active", d.Active+1,
+				"entries", len(d.Entries()), "took", time.Since(start))
 			a.setDoc(d, "", "")
-			if d.ReadOnly != nil {
+			if d.ReadOnly != nil && !d.IsEFS() {
 				a.mb.ShowWarning(appName, Tf("err.readOnly", d.ReadOnly.Error()))
 			}
 			a.setMsg(Tf("msg.opened", d.Name))
@@ -954,7 +1023,11 @@ func (a *App) openPath(path string) {
 
 // OpenDemo открывает встроенный образ.
 func (a *App) OpenDemo() error {
-	d, err := OpenDocument("", "demo.ifs", DemoContainer(), a.StartImage)
+	name, data := "demo.ifs", DemoContainer()
+	if a.Format == FormatEFS {
+		name, data = "demo.efs", DemoEFS()
+	}
+	d, err := OpenDocument("", name, data, a.StartImage)
 	if err != nil {
 		return err
 	}
@@ -963,14 +1036,14 @@ func (a *App) OpenDemo() error {
 }
 
 func (a *App) cmdSave() {
-	if !a.needDoc() {
+	if !a.needDoc() || a.refuseRO() {
 		return
 	}
 	a.save(a.doc.Path, nil)
 }
 
 func (a *App) cmdSaveAs() {
-	if !a.needDoc() {
+	if !a.needDoc() || a.refuseRO() {
 		return
 	}
 	a.saveAs(nil)
@@ -1123,9 +1196,9 @@ func (a *App) cmdExtractAll() {
 }
 
 func (a *App) extractAllTo(dir string) {
-	img := a.doc.Image()
+	doc := a.doc
 	a.background(Tf("msg.extracting", dir), func() func() {
-		st, err := ExtractAll(img.Entries, img.FileBytes, dir)
+		st, err := ExtractAll(doc.Entries(), doc.ReadEntry, dir)
 		return func() {
 			if err != nil {
 				a.showErr(T("err.extract"), err)
@@ -1159,7 +1232,7 @@ func (a *App) afterEdit(sel string) {
 }
 
 func (a *App) cmdDelete() {
-	if !a.needDoc() {
+	if !a.needDoc() || a.refuseRO() {
 		return
 	}
 	n := a.selectedNode()
@@ -1171,7 +1244,7 @@ func (a *App) cmdDelete() {
 }
 
 func (a *App) deleteNode(n *Node) {
-	if !a.needDoc() {
+	if !a.needDoc() || a.refuseRO() {
 		return
 	}
 	name := DisplayPath(n.Path)
@@ -1210,7 +1283,7 @@ func (a *App) doDelete(n *Node, tree bool) {
 }
 
 func (a *App) cmdReplace() {
-	if !a.needDoc() {
+	if !a.needDoc() || a.refuseRO() {
 		return
 	}
 	n := a.selectedFile()
@@ -1267,6 +1340,9 @@ func (a *App) onDrop(x, y int, paths []string) {
 			if r, ok := a.grid.Grid.ItemAtRow(row).(*Row); ok && !r.up && r.node.Entry != nil && r.node.Entry.Kind == qnxifs.KindFile {
 				n, src := r.node, paths[0]
 				a.grid.Grid.SetSelectedIndex(row)
+				if a.refuseRO() {
+					return
+				}
 				a.mb.ShowQuestion(T("drop.title"), Tf("drop.ask", DisplayPath(n.Path), filepath.Base(src)), func(res widget.MessageBoxResult) {
 					if res == widget.MBResultYes {
 						a.replaceFromFile(n, src)

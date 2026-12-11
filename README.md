@@ -2,14 +2,15 @@
 
 # qnxfs
 
-Go library and command-line tool for parsing and editing QNX IFS (Image File System) firmware images.
+Go library and command-line tool for parsing and editing QNX IFS (Image File System) firmware images, and for reading QNX EFS (embedded flash filesystem) images.
 
 - `ifs` - parser and editor for QNX IFS images.
+- `efs` - read-only parser for QNX EFS (F3S) flash filesystem images.
 - `lzo`, `ucl` - pure-Go LZO1X and UCL NRV2B block decoders and encoders.
 - `cmd/qnxfs` - command-line tool.
 - `cmd/ifsmanager` - graphical image manager ("IFS Manager"), a separate Go module.
 
-The library and the CLI use only the Go standard library (no cgo). The `ifs` package never touches the file system: bytes in, bytes out.
+The library and the CLI use only the Go standard library (no cgo). The `ifs` and `efs` packages never touch the file system: bytes in, bytes out.
 
 Tested on real-world automotive QNX 6.x images (LZO and UCL).
 
@@ -24,6 +25,7 @@ Tested on real-world automotive QNX 6.x images (LZO and UCL).
 - Data that follows the image in the file is never shifted: the image may grow only into the padding after it (`ErrNoSpace` otherwise), see `Slack`.
 - Multi-image containers (for example a flash dump with a main and a backup boot image): `ScanImages`, `OpenEditorAt`.
 - LZO1X and UCL NRV2B encoders in pure Go, usable on their own.
+- Package `efs` (read-only): units, boot info, extents, directory tree, supersede chains, inflator LZO/UCL compressed files. Verified on real-world images that contain no deleted, superseded or compressed entries; those paths are covered by synthetic tests only.
 
 ## Install
 
@@ -98,6 +100,32 @@ packed = ucl.CompressNRV2B(src)
 plain, err = ucl.DecompressNRV2B(packed, maxOut)
 ```
 
+## EFS quick start
+
+```go
+import "github.com/oops1/qnxfs/efs"
+
+data, _ := os.ReadFile("flash.efs")
+if !efs.Detect(data) {
+	log.Fatal("not an EFS image")
+}
+img, err := efs.Parse(data)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(img.Mountpoint, len(img.Units), "units")
+for i := range img.Entries {
+	e := &img.Entries[i]
+	if e.Kind == efs.KindFile {
+		content, _ := img.ReadFile(e) // inflator data is decompressed; ReadFileRaw gives stored bytes
+		fmt.Println(e.Path, len(content), e.Compressed)
+	}
+}
+st := img.Stats() // used, free and reclaimable bytes, extent and entry counters
+```
+
+`efs.ParseWithLimits` and `efs.DefaultLimits` control the hostile-input limits. Entries that cannot be read are listed in `img.Omitted` instead of failing the whole parse.
+
 ## Editing policy and caveats
 
 The guiding rule is minimal disturbance. Executables in an IFS run in place (XIP) and may be tied to their address, so:
@@ -137,15 +165,19 @@ out, err := ed.Bytes()                             // the whole file, other imag
 ```
 qnxfs info    IMAGE                      headers, compression, checksums, slack, counts
 qnxfs ls      IMAGE                      mode, uid/gid, size, offset, path (link -> target)
-qnxfs cat     IMAGE PATH                 file content to stdout
+qnxfs cat     [-raw] IMAGE PATH          file content to stdout
 qnxfs extract IMAGE DIR                  regular files and directories into DIR
-qnxfs rm      [-r] [-o OUT] IMAGE PATH...   delete
-qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file
+qnxfs rm      [-r] [-o OUT] IMAGE PATH...   delete (IFS only)
+qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file (IFS only)
 ```
+
+The format is detected from the content: an EFS flash filesystem is read as EFS, anything else as IFS.
 
 | Flag | Applies to | Meaning |
 |---|---|---|
-| `-image N` | all commands | N-th boot image of the file (1-based, default 1); accepted before the command and after it |
+| `-format F` | all commands | `auto` (default), `ifs` or `efs`; forces the format instead of detecting it |
+| `-image N` | all commands | N-th boot image of an IFS file (1-based, default 1); accepted before the command and after it; for EFS it must be 1 |
+| `-raw` | `cat` | EFS only: write the stored bytes of a compressed file instead of the decompressed content (an error for IFS) |
 | `-r` | `rm` | remove directories with their contents |
 | `-o OUT` | `rm`, `replace` | write the result to OUT instead of editing IMAGE in place |
 | `-no-backup` | `rm`, `replace` | do not keep `IMAGE.bak` on in-place edits |
@@ -153,6 +185,8 @@ qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file
 Flags go before positional arguments. Without `-image`, `info` first prints one line per image found (number, offset, end, compression, `stored_size`, filler after it), then the details of the selected one, including the growth slack. Editing commands write the whole file, print the `stored_size` change, the number of reused blocks and the remaining slack; on `ErrNoSpace` nothing is written and an explanatory message is printed.
 
 Without `-o` the image is edited in place through a temporary file and a rename; the previous image stays in `IMAGE.bak`. `extract` rejects paths with `..`, absolute paths and drive letters, and skips symbolic links and devices with a message.
+
+EFS images are read-only in this version: `rm` and `replace` fail with "EFS images are read-only in this version" and write nothing. For EFS, `info` prints the unit layout (size, data/spare/erased counts, alignment), boot revision, mountpoint, root pointer, entry counts, compressed files, stored and uncompressed bytes, space statistics, omitted entries and trailing bytes. `ls` uses the same columns as for IFS, without the offset; the size of a compressed file is its uncompressed size, followed by a `z` marker. `cat` and `extract` write decompressed content; `extract` skips symbolic links and devices with a message.
 
 Git Bash on Windows: MSYS turns arguments like `/etc/hosts` into a Windows path (`C:/Program Files/Git/etc/hosts`). Write entry paths without the leading slash: `etc/hosts`.
 
@@ -171,6 +205,7 @@ go test ./...
 ```
 
 The tests are self-contained: synthetic images are built in code (both byte orders, bare imagefs, uncompressed boot image, zlib, gzip, LZO, UCL); no network or external files are needed. Fuzz targets exist for the LZO and UCL decoders.
+EFS images are built synthetically too (units, extents, supersede chains, LZO and UCL inflator files).
 
 The GUI module has its own `go.mod` (with a `replace` to the repository root); test it from `cmd/ifsmanager`:
 
@@ -187,7 +222,7 @@ The project is inspired by [jtang613/qnx_dumpers](https://github.com/jtang613/qn
 
 ## Roadmap
 
-Support for QNX EFS (embedded flash filesystem) is in progress.
+EFS editing (delete/replace) is not implemented yet: the header ECC field of the on-flash extent headers is not understood.
 
 ## License
 
