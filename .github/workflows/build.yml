@@ -42,9 +42,9 @@ jobs:
             Remove-Item Env:GOOS, Env:GOARCH
             ./cmd/ifsmanager/build.ps1 -Arch $arch -Out "$dir/ifsmanager.exe"
           }
-      - name: Build Linux and macOS
+      - name: Build Linux
         run: |
-          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          for t in linux/amd64 linux/arm64; do
             os=${t%/*}; arch=${t#*/}
             dir="$PWD/stage/qnxfs-${VERSION}-${os}-${arch}"
             mkdir -p "$dir"
