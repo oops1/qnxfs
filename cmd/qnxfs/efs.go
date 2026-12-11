@@ -65,7 +65,9 @@ func replaceEFS(l *loaded, image, path string, content []byte, o *outputFlags, s
 		fmt.Fprintf(stdout, "replaced /%s in place (%d bytes, %d extents: %s)\n", e.Path, e.Size, len(e.Extents), ptrList(e.Extents))
 	} else {
 		note := ""
-		if e.Compressed {
+		if info.Recompressed {
+			note = ", recompressed"
+		} else if e.Compressed {
 			note = ", stored uncompressed"
 		}
 		fmt.Fprintf(stdout, "replaced /%s: %d -> %d bytes, %d new extents, %d extents freed, units %v%s\n",
@@ -145,7 +147,8 @@ func infoEFS(w io.Writer, img *efs.Image) {
 	for i := range img.Units {
 		nh += len(img.Units[i].Heads)
 	}
-	fmt.Fprintf(w, "header ECC:       %d headers, %d bad\n", nh, img.VerifyECC())
+	valid, bad, none := img.ECCStats()
+	fmt.Fprintf(w, "header ECC:       %d headers: %d valid, %d bad, %d without ECC\n", nh, valid, bad, none)
 	check := "ok"
 	if err := img.Check(); err != nil {
 		check = err.Error()

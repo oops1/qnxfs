@@ -98,7 +98,9 @@ func (img *Image) compactUnit(ui int, buf []byte) (changed bool, freed int) {
 		} else {
 			w.flags(hb, flagLast, 0)
 		}
-		hb[12] = HeaderECC(hb)[0] // pointer ECC kept
+		if img.HasECC {
+			hb[12] = HeaderECC(hb)[0] // pointer ECC kept
+		}
 	}
 	if bytes.Equal(nu, old) {
 		return false, 0
@@ -132,6 +134,7 @@ func (img *Image) Reclaimable() int {
 	if err != nil {
 		return 0
 	}
+	ni.maxExt, ni.reserve = img.maxExt, img.reserve
 	return max(0, ni.Free()-img.Free())
 }
 
@@ -212,6 +215,6 @@ func (ed *Editor) commitCompact(buf []byte, before map[string][]byte) error {
 			return fmt.Errorf("entry %s changed, compaction discarded", x.Path)
 		}
 	}
-	ed.data, ed.img, ed.dirty = buf, b, true
+	ed.adopt(buf, b)
 	return nil
 }

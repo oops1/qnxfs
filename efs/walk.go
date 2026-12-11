@@ -250,7 +250,10 @@ func (img *Image) collect(e *Entry) error {
 		if err != nil {
 			return err
 		}
-		if t := h.Type(); (t != ExtFile && t != ExtXIP) || !h.Valid {
+		// mkefs gives fifos an empty dir-type extent.
+		t := h.Type()
+		empty := t == ExtDir && h.TextSize == 0
+		if (t != ExtFile && t != ExtXIP && !empty) || !h.Valid {
 			return ptrErr(cur, ErrBadExtent)
 		}
 		if h.Live() && h.TextSize > 0 {

@@ -9,13 +9,38 @@ import (
 	"strings"
 )
 
-// Allocation limits, after mkefs: 16 KiB extents, one spare
-// header slot per unit; no crumbs below minExtentText.
+// Allocation defaults; layout limits come from the image.
 const (
-	maxExtentText = 16384
-	minExtentText = 1024
-	reserveSlots  = 1
+	defaultMaxExtent = 16384 // mkefs, when no evidence
+	minExtentText    = 1024  // no crumbs below this
 )
+
+// conventions derives extent size and spare slots from mkefs output.
+func (img *Image) conventions() (maxExt, reserve int) {
+	reserve = 1
+	for ui := range img.Units {
+		u := &img.Units[ui]
+		if u.State != UnitData {
+			continue
+		}
+		top := 0
+		for hi := range u.Heads {
+			h := &u.Heads[hi]
+			top = max(top, h.TextOffset+h.TextSize)
+			if h.Type() == ExtFile && h.Live() {
+				maxExt = max(maxExt, h.TextSize)
+			}
+		}
+		// mkefs of one family keeps a free header slot.
+		if u.Size-len(u.Heads)*HeadSize-alignUp(top, 1<<img.AlignPow2) < HeadSize {
+			reserve = 0
+		}
+	}
+	if maxExt < minExtentText {
+		maxExt = defaultMaxExtent
+	}
+	return maxExt, reserve
+}
 
 // Status bits of new file extents, as mkefs writes them.
 const (
@@ -33,6 +58,7 @@ type ReplaceInfo struct {
 	UnitsTouched     []int // physical unit indices
 	Compacted        bool  // image compacted first
 	Reclaimed        int   // bytes regained by that
+	Recompressed     bool  // stored in the file's inflator framing
 }
 
 // chainExt is one extent of a data chain.
@@ -126,12 +152,7 @@ func (w *hdrw) setNext(hb []byte, p ExtPtr) {
 	} else {
 		w.flags(hb, flagNoNext, 0)
 	}
-	seal(hb)
-}
-
-func seal(hb []byte) {
-	e := HeaderECC(hb)
-	copy(hb[12:15], e[:])
+	w.img.seal(hb)
 }
 
 func (w *hdrw) markDeleted(c chainExt) {
@@ -170,6 +191,7 @@ func (img *Image) plan(n int) (slots []slot, got int) {
 		order = append(order, ui)
 	}
 	sort.Slice(order, func(a, b int) bool { return img.Units[order[a]].Logical < img.Units[order[b]].Logical })
+	maxExt, reserve := img.maxExt, img.reserve
 	for _, ui := range order {
 		u := &img.Units[ui]
 		top, ok := img.allocatable(u)
@@ -177,7 +199,7 @@ func (img *Image) plan(n int) (slots []slot, got int) {
 			continue
 		}
 		for nh := len(u.Heads); got < n; nh++ {
-			k := min(u.Size-(nh+1+reserveSlots)*HeadSize-top, maxExtentText, n-got)
+			k := min(u.Size-(nh+1+reserve)*HeadSize-top, maxExt, n-got)
 			if k <= 0 || k < min(n-got, minExtentText) {
 				break
 			}
@@ -242,9 +264,10 @@ func slotPtr(img *Image, s slot) ExtPtr {
 // a partly used last extent has its size field rewritten and its
 // tail erased, unused extents are marked deleted and unlinked,
 // and growth goes to new extents appended in free unit gaps
-// (mkefs layout: at most 16 KiB each, aligned). Compressed files
-// are stored uncompressed. Directory entries are not changed,
-// except programming `first` of a file that had no extents.
+// (extent size and spare slots follow the image's own layout).
+// A UCL-compressed file is recompressed in its framing; other
+// compressed files are stored uncompressed. Directory entries are
+// not changed, except programming `first` of a file that had none.
 func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 	return ed.replace(path, content, true)
 }
@@ -258,7 +281,22 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 	if e.Kind != KindFile {
 		return ReplaceInfo{}, fmt.Errorf("%w: %s is %s", ErrNotFile, path, e.Kind)
 	}
-	info := ReplaceInfo{OldSize: e.Size, NewSize: len(content)}
+	plain, packed := content, false
+	if _, ok := ParseInflatorHeader(plain); ok {
+		return ReplaceInfo{}, fmt.Errorf("%w: %s: content would read as compressed", ErrUnsupportedLayout, path)
+	}
+	if e.Compressed {
+		raw, err := img.ReadFileRaw(e)
+		if err != nil {
+			return ReplaceInfo{}, fmt.Errorf("%s: %w", path, err)
+		}
+		hdr, _ := ParseInflatorHeader(raw)
+		content, packed = deflate(plain, hdr)
+		if !packed {
+			content = plain
+		}
+	}
+	info := ReplaceInfo{OldSize: e.Size, NewSize: len(content), Recompressed: packed}
 	if !e.Compressed && len(content) == e.Size {
 		old := ed.data
 		if err := ed.ReplaceSameSize(path, content); err != nil {
@@ -291,7 +329,7 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 				rec = img.Reclaimable()
 			}
 			if need <= free+rec {
-				return ed.compactThenReplace(path, content)
+				return ed.compactThenReplace(path, plain)
 			}
 			return ReplaceInfo{}, fmt.Errorf("%w: %s needs %d more bytes, %d free, %d reclaimable", ErrNoSpace, path, need, free, rec)
 		}
@@ -316,7 +354,7 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 			}
 			hb := w.head(c.ui, c.h.Index)
 			img.Endian.order().PutUint16(hb[22:], uint16(n))
-			seal(hb)
+			img.seal(hb)
 		}
 		last = i
 	}
@@ -337,6 +375,9 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 		got, err := ni.ReadFileRaw(ne)
 		if err != nil || !bytes.Equal(got, content) {
 			return fmt.Errorf("read-back mismatch")
+		}
+		if got, err = ni.ReadFile(ne); err != nil || !bytes.Equal(got, plain) {
+			return fmt.Errorf("read-back mismatch after inflate")
 		}
 		return nil
 	})
@@ -460,7 +501,7 @@ func (ed *Editor) commit(buf []byte, gone, changed map[string]bool, extra func(*
 			return fmt.Errorf("%w, edit discarded", err)
 		}
 	}
-	ed.data, ed.img, ed.dirty = buf, ni, true
+	ed.adopt(buf, ni)
 	return nil
 }
 

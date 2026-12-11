@@ -119,7 +119,7 @@ func (ed *Editor) ReplaceSameSize(path string, content []byte) error {
 	if got, err := nimg.ReadFileRaw(ne); err != nil || string(got) != string(content) {
 		return fmt.Errorf("%s: read-back mismatch, edit discarded", path)
 	}
-	ed.data, ed.img, ed.dirty = buf, nimg, true
+	ed.adopt(buf, nimg)
 	return nil
 }
 
@@ -205,6 +205,12 @@ func sameEntry(x, y *Entry) bool {
 		x.Ctime == y.Ctime && x.Moves == y.Moves && x.Size == y.Size &&
 		x.Dirent == y.Dirent && x.Current == y.Current && x.First == y.First &&
 		x.Parent == y.Parent && slices.Equal(x.Extents, y.Extents)
+}
+
+// adopt commits an edit, keeping the layout conventions.
+func (ed *Editor) adopt(buf []byte, ni *Image) {
+	ni.maxExt, ni.reserve = ed.img.maxExt, ed.img.reserve
+	ed.data, ed.img, ed.dirty = buf, ni, true
 }
 
 // Dirty reports whether any content was replaced.

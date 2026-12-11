@@ -379,7 +379,7 @@ func TestEFSReplace(t *testing.T) {
 		}
 	}
 	info, _, _ := runCLI(t, "info", image)
-	if !strings.Contains(info, ", 0 bad") || !strings.Contains(info, "consistency:      ok") {
+	if !strings.Contains(info, " valid, 0 bad, 0 without ECC") || !strings.Contains(info, "consistency:      ok") {
 		t.Fatalf("info:\n%s", info)
 	}
 }
