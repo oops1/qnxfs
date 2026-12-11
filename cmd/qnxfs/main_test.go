@@ -1,0 +1,333 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	qnxifs "github.com/oops1/qnxfs/ifs"
+)
+
+var le = binary.LittleEndian
+
+type tEntry struct {
+	path, target string
+	mode         uint32
+	data         []byte
+}
+
+func pad4(b []byte) []byte {
+	for len(b)%4 != 0 {
+		b = append(b, 0)
+	}
+	return b
+}
+
+// buildImage builds a little-endian bare imagefs.
+func buildImage(entries []tEntry) []byte {
+	var dir []byte
+	type fix struct{ at, idx int }
+	var fixes []fix
+	for i, e := range entries {
+		d := make([]byte, 24)
+		le.PutUint32(d[4:], uint32(i+1))
+		le.PutUint32(d[8:], e.mode)
+		switch e.mode & qnxifs.SIfmt {
+		case qnxifs.SIfreg:
+			fixes = append(fixes, fix{len(dir) + 24, i})
+			d = append(d, make([]byte, 8)...)
+			d = append(d, e.path...)
+		case qnxifs.SIflnk:
+			d = le.AppendUint16(d, uint16(len(e.path)+1))
+			d = le.AppendUint16(d, uint16(len(e.target)+1))
+			d = append(append(append(d, e.path...), 0), e.target...)
+		case qnxifs.SIfdir:
+			d = append(d, e.path...)
+		default:
+			d = append(d, make([]byte, 8)...)
+			d = append(d, e.path...)
+		}
+		d = pad4(append(d, 0))
+		le.PutUint16(d, uint16(len(d)))
+		dir = append(dir, d...)
+	}
+	dir = append(dir, 0, 0, 0, 0)
+	const hl = qnxifs.ImageHeaderSize
+	img := make([]byte, hl)
+	copy(img, "imagefs")
+	img = append(img, dir...)
+	hdrDir := len(img)
+	for _, f := range fixes {
+		le.PutUint32(img[hl+f.at:], uint32(len(img)))
+		le.PutUint32(img[hl+f.at+4:], uint32(len(entries[f.idx].data)))
+		img = pad4(append(img, entries[f.idx].data...))
+	}
+	img = append(img, 0, 0, 0, 0)
+	le.PutUint32(img[8:], uint32(len(img)))
+	le.PutUint32(img[12:], uint32(hdrDir))
+	le.PutUint32(img[16:], hl)
+	le.PutUint32(img[len(img)-4:], qnxifs.ChecksumRegion(img[:len(img)-4], qnxifs.LittleEndian))
+	return img
+}
+
+func runCLI(t *testing.T, args ...string) (string, string, int) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := run(args, &out, &errb)
+	return out.String(), errb.String(), code
+}
+
+func testImage(t *testing.T) (string, string) {
+	dir := t.TempDir()
+	img := buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "bin", mode: 0o040755},
+		{path: "bin/hello", mode: 0o100755, data: []byte("hello world\n")},
+		{path: "bin/link", target: "hello", mode: 0o120777},
+		{path: "dev", mode: 0o040755},
+		{path: "dev/null", mode: 0o020666},
+		{path: "../evil", mode: 0o100644, data: []byte("evil")},
+		{path: "etc", mode: 0o040755},
+		{path: "etc/conf", mode: 0o100644, data: []byte("a=1\n")},
+	})
+	path := filepath.Join(dir, "test.ifs")
+	if err := os.WriteFile(path, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, path
+}
+
+func TestCLIReadCommands(t *testing.T) {
+	dir, image := testImage(t)
+	out, _, code := runCLI(t, "info", image)
+	if code != 0 || !strings.Contains(out, "bare imagefs") || !strings.Contains(out, "(valid)") || !strings.Contains(out, "file 3") {
+		t.Fatalf("info: %d\n%s", code, out)
+	}
+	out, _, code = runCLI(t, "ls", image)
+	if code != 0 || !strings.Contains(out, "/bin/link -> hello") || !strings.Contains(out, "-rwxr-xr-x") || !strings.Contains(out, "crw-rw-rw-") {
+		t.Fatalf("ls: %d\n%s", code, out)
+	}
+	out, _, code = runCLI(t, "cat", image, "/bin/hello")
+	if code != 0 || out != "hello world\n" {
+		t.Fatalf("cat: %q", out)
+	}
+	if _, _, code = runCLI(t, "cat", image, "bin"); code != 1 {
+		t.Fatal("cat on dir must fail")
+	}
+	dest := filepath.Join(dir, "x")
+	out, errs, code := runCLI(t, "extract", image, dest)
+	if code != 0 || !strings.Contains(errs, "skipping symlink /bin/link") || !strings.Contains(errs, "unsafe path") {
+		t.Fatalf("extract: %d %s %s", code, out, errs)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "bin", "hello"))
+	if err != nil || string(got) != "hello world\n" {
+		t.Fatal("extracted content")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "evil")); err == nil {
+		t.Fatal("path traversal")
+	}
+	if _, _, code = runCLI(t, "bogus"); code != 2 {
+		t.Fatal("unknown command")
+	}
+	if _, _, code = runCLI(t); code != 2 {
+		t.Fatal("no args")
+	}
+}
+
+func TestSafePath(t *testing.T) {
+	for _, p := range []string{"../a", "a/../../b", "/abs", "C:/x", "c:x", `a\b`, "a//b", "./a"} {
+		if _, err := safePath("root", p); err == nil {
+			t.Fatalf("%q accepted", p)
+		}
+	}
+	if got, err := safePath("root", "a/b"); err != nil || got != filepath.Join("root", "a", "b") {
+		t.Fatal(got, err)
+	}
+}
+
+func TestCLIEditCommands(t *testing.T) {
+	dir, image := testImage(t)
+	orig, _ := os.ReadFile(image)
+
+	out := filepath.Join(dir, "out.ifs")
+	if _, errs, code := runCLI(t, "rm", "-o", out, image, "etc"); code != 1 || !strings.Contains(errs, "-r") {
+		t.Fatalf("rm non-empty dir: %d %s", code, errs)
+	}
+	if s, errs, code := runCLI(t, "rm", "-r", "-o", out, image, "etc", "dev/null"); code != 0 {
+		t.Fatalf("rm -r: %s %s", s, errs)
+	}
+	if now, _ := os.ReadFile(image); !bytes.Equal(now, orig) {
+		t.Fatal("-o modified input")
+	}
+	img, err := qnxifs.ParseImagefs(mustRead(t, out))
+	if err != nil || len(img.Entries) != 6 {
+		t.Fatalf("after rm: %v", err)
+	}
+
+	local := filepath.Join(dir, "new.bin")
+	os.WriteFile(local, bytes.Repeat([]byte("N"), 100), 0o644)
+	if s, errs, code := runCLI(t, "replace", image, "bin/hello", local); code != 0 || !strings.Contains(s, "moved") {
+		t.Fatalf("replace: %s %s", s, errs)
+	}
+	if bak := mustRead(t, image+".bak"); !bytes.Equal(bak, orig) {
+		t.Fatal("backup differs")
+	}
+	if s, _, _ := runCLI(t, "cat", image, "bin/hello"); s != strings.Repeat("N", 100) {
+		t.Fatal("replace content")
+	}
+	if c, ok := mustParse(t, image).ImageChecksum(); !ok || !c.Valid() {
+		t.Fatal("checksum")
+	}
+
+	if _, _, code := runCLI(t, "rm", "-no-backup", image, "bin/link"); code != 0 {
+		t.Fatal("rm -no-backup")
+	}
+	if len(mustParse(t, image).Entries) != 8 {
+		t.Fatal("in-place rm")
+	}
+	if bak := mustRead(t, image+".bak"); !bytes.Equal(bak, orig) {
+		t.Fatal("-no-backup touched backup")
+	}
+	if _, _, code := runCLI(t, "replace", image, "bin", local); code != 1 {
+		t.Fatal("replace dir")
+	}
+	if _, _, code := runCLI(t, "replace", image, "bin/hello"); code != 2 {
+		t.Fatal("replace usage")
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("temp file left: %s", e.Name())
+		}
+	}
+}
+
+// bootImage wraps fs in an uncompressed startup header.
+func bootImage(fs []byte) []byte {
+	h := make([]byte, 256)
+	copy(h, []byte{0xEB, 0x7E, 0xFF, 0x00})
+	le.PutUint16(h[4:], 1)
+	le.PutUint16(h[8:], 256)
+	le.PutUint32(h[32:], 256)
+	le.PutUint32(h[36:], uint32(256+len(fs)))
+	le.PutUint32(h[44:], uint32(len(fs)))
+	return append(h, fs...)
+}
+
+func multiImage(t *testing.T) (string, string, []byte, int) {
+	dir := t.TempDir()
+	a := bootImage(buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "etc", mode: 0o040755},
+		{path: "etc/hosts", mode: 0o100644, data: []byte("127.0.0.1 one\n")},
+	}))
+	b := bootImage(buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "etc", mode: 0o040755},
+		{path: "etc/hosts", mode: 0o100644, data: []byte("127.0.0.1 two\n")},
+	}))
+	second := 0x400
+	data := append(a, bytes.Repeat([]byte{0xFF}, second-len(a))...)
+	data = append(data, b...)
+	path := filepath.Join(dir, "multi.ifs")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, path, data, second
+}
+
+func TestCLIMultiImage(t *testing.T) {
+	dir, image, data, second := multiImage(t)
+	out, _, code := runCLI(t, "info", image)
+	if code != 0 || !strings.Contains(out, "bootable images:  2") || !strings.Contains(out, "#2 offset 0x400") ||
+		!strings.Contains(out, "image #1:") || !strings.Contains(out, "bytes of padding") {
+		t.Fatalf("info: %d\n%s", code, out)
+	}
+	out, _, code = runCLI(t, "info", "-image", "2", image)
+	if code != 0 || strings.Contains(out, "bootable images") || !strings.Contains(out, "offset 0x400") || !strings.Contains(out, "unbounded") {
+		t.Fatalf("info -image 2: %d\n%s", code, out)
+	}
+	if out, _, code = runCLI(t, "-image", "2", "cat", image, "/etc/hosts"); code != 0 || out != "127.0.0.1 two\n" {
+		t.Fatalf("global -image: %q", out)
+	}
+	if out, _, code = runCLI(t, "cat", image, "etc/hosts"); code != 0 || out != "127.0.0.1 one\n" {
+		t.Fatalf("default image: %q", out)
+	}
+	if _, errs, code := runCLI(t, "cat", "-image", "3", image, "etc/hosts"); code != 1 || !strings.Contains(errs, "has 2") {
+		t.Fatalf("out of range: %s", errs)
+	}
+	if _, errs, code := runCLI(t, "cat", image, "C:/Program Files/Git/etc/hosts"); code != 1 || !strings.Contains(errs, "Git Bash") {
+		t.Fatalf("hint: %s", errs)
+	}
+
+	local := filepath.Join(dir, "hosts")
+	os.WriteFile(local, []byte("10.0.0.1 changed\n"), 0o644)
+	o1 := filepath.Join(dir, "o1.ifs")
+	s, errs, code := runCLI(t, "replace", "-image", "2", "-o", o1, image, "etc/hosts", local)
+	if code != 0 || !strings.Contains(s, "image #2") {
+		t.Fatalf("replace -image 2: %s %s", s, errs)
+	}
+	got := mustRead(t, o1)
+	if !bytes.Equal(got[:second], data[:second]) {
+		t.Fatal("image 1 changed")
+	}
+	if out, _, _ = runCLI(t, "cat", "-image", "2", o1, "etc/hosts"); out != "10.0.0.1 changed\n" {
+		t.Fatalf("edited content %q", out)
+	}
+
+	o2 := filepath.Join(dir, "o2.ifs")
+	if s, errs, code = runCLI(t, "replace", "-o", o2, image, "etc/hosts", local); code != 0 || !strings.Contains(s, "slack") {
+		t.Fatalf("replace image 1: %s %s", s, errs)
+	}
+	got = mustRead(t, o2)
+	if len(got) != len(data) || !bytes.Equal(got[second:], data[second:]) {
+		t.Fatal("image 2 moved or changed")
+	}
+
+	big := filepath.Join(dir, "big")
+	os.WriteFile(big, bytes.Repeat([]byte("x"), 4096), 0o644)
+	o3 := filepath.Join(dir, "o3.ifs")
+	if _, errs, code = runCLI(t, "replace", "-o", o3, image, "etc/hosts", big); code != 1 || !strings.Contains(errs, "does not fit") {
+		t.Fatalf("no space: %d %s", code, errs)
+	}
+	if _, err := os.Stat(o3); err == nil {
+		t.Fatal("output written on error")
+	}
+	if _, _, code = runCLI(t, "-image", "0", "ls", image); code != 2 {
+		t.Fatal("-image 0 accepted")
+	}
+	if out, errs, code = runCLI(t, "ls", "-image", "2", image); code != 0 || !strings.Contains(out, "/etc/hosts") {
+		t.Fatalf("ls: %s", errs)
+	}
+}
+
+func TestCLIBareImageSelection(t *testing.T) {
+	_, image := testImage(t)
+	if _, errs, code := runCLI(t, "ls", "-image", "2", image); code != 1 || !strings.Contains(errs, "no bootable images") {
+		t.Fatalf("bare -image 2: %s", errs)
+	}
+	if out, _, code := runCLI(t, "info", "-image", "1", image); code != 0 || !strings.Contains(out, "bare imagefs") {
+		t.Fatal("bare -image 1")
+	}
+}
+
+func mustRead(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustParse(t *testing.T, p string) *qnxifs.Image {
+	t.Helper()
+	img, err := qnxifs.ParseImagefs(mustRead(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
+}

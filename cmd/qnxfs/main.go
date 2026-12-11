@@ -1,0 +1,574 @@
+// Command qnxfs inspects and edits QNX IFS images.
+package main
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	qnxifs "github.com/oops1/qnxfs/ifs"
+)
+
+const usage = `usage:
+  qnxfs [-image N] info    [-image N] IMAGE
+  qnxfs [-image N] ls      [-image N] IMAGE
+  qnxfs [-image N] cat     [-image N] IMAGE PATH
+  qnxfs [-image N] extract [-image N] IMAGE DIR
+  qnxfs [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
+  qnxfs [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
+
+-image N selects the N-th bootable image of the file (default 1);
+edits write the whole file back. Flags go before positional arguments.
+PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
+`
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// imageFlag is the 1-based image index and whether it was given.
+type imageFlag struct {
+	n   int
+	set bool
+}
+
+func (f *imageFlag) String() string {
+	if f == nil {
+		return "1"
+	}
+	return strconv.Itoa(f.n)
+}
+
+func (f *imageFlag) Set(s string) error {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return errors.New("must be a positive number")
+	}
+	f.n, f.set = n, true
+	return nil
+}
+
+// run executes one command and returns the exit code.
+func run(args []string, stdout, stderr io.Writer) int {
+	sel := &imageFlag{n: 1}
+	global := newFlags("qnxfs", stderr)
+	global.Var(sel, "image", "bootable image number, 1-based")
+	if err := global.Parse(args); err != nil {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	args = global.Args()
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	cmds := map[string]func([]string, *imageFlag, io.Writer, io.Writer) error{
+		"info": cmdInfo, "ls": cmdLs, "cat": cmdCat, "extract": cmdExtract,
+		"rm": cmdRm, "replace": cmdReplace,
+	}
+	fn, ok := cmds[args[0]]
+	if !ok {
+		fmt.Fprintf(stderr, "unknown command %q\n%s", args[0], usage)
+		return 2
+	}
+	if err := fn(args[1:], sel, stdout, stderr); err != nil {
+		var ue usageError
+		if errors.As(err, &ue) {
+			fmt.Fprintf(stderr, "%s\n%s", err, usage)
+			return 2
+		}
+		fmt.Fprintf(stderr, "qnxfs %s: %v\n", args[0], err)
+		return 1
+	}
+	return 0
+}
+
+type usageError string
+
+func (u usageError) Error() string { return string(u) }
+
+func newFlags(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+// cmdFlags parses a subcommand's flags, including -image.
+func cmdFlags(name string, args []string, sel *imageFlag, stderr io.Writer, extra func(*flag.FlagSet)) (*flag.FlagSet, error) {
+	fs := newFlags(name, stderr)
+	fs.Var(sel, "image", "bootable image number, 1-based")
+	if extra != nil {
+		extra(fs)
+	}
+	if err := fs.Parse(args); err != nil {
+		return nil, usageError(err.Error())
+	}
+	return fs, nil
+}
+
+// loaded is a file with the selected image parsed.
+type loaded struct {
+	data  []byte
+	locs  []qnxifs.ImageLocation
+	index int // 0-based into locs; -1 when bare
+	img   *qnxifs.Image
+}
+
+// load reads a file and parses the selected image.
+func load(path string, sel *imageFlag) (*loaded, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	l := &loaded{data: data, index: -1}
+	if !bytes.HasPrefix(data, []byte(qnxifs.ImageSignature)) {
+		l.locs = qnxifs.ScanImages(data)
+	}
+	if len(l.locs) == 0 {
+		if sel.n != 1 {
+			return nil, fmt.Errorf("image %d requested, but the file has no bootable images", sel.n)
+		}
+		img, err := qnxifs.Parse(data)
+		if err != nil {
+			bare, err2 := qnxifs.ParseImagefs(data)
+			if err2 != nil {
+				return nil, err
+			}
+			img = bare
+		}
+		l.img = img
+		return l, nil
+	}
+	if sel.n > len(l.locs) {
+		return nil, fmt.Errorf("image %d requested, but the file has %d", sel.n, len(l.locs))
+	}
+	l.index = sel.n - 1
+	if l.img, err = qnxifs.ParseAt(data, l.locs[l.index].Offset); err != nil {
+		return nil, fmt.Errorf("image %d: %w", sel.n, err)
+	}
+	return l, nil
+}
+
+// padAfter counts 0xFF/0x00 filler after image i up to the next one.
+func (l *loaded) padAfter(i int) int {
+	end, next := l.locs[i].End, len(l.data)
+	if i+1 < len(l.locs) {
+		next = l.locs[i+1].Offset
+	}
+	gap := l.data[end:next]
+	if len(gap) == 0 || gap[0] != 0xFF && gap[0] != 0x00 {
+		return 0
+	}
+	n := 1
+	for n < len(gap) && gap[n] == gap[0] {
+		n++
+	}
+	return n
+}
+
+func positional(args []string, n int, what string) error {
+	if len(args) != n {
+		return usageError("expected " + what)
+	}
+	return nil
+}
+
+func cmdInfo(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	fs, err := cmdFlags("info", args, sel, stderr, nil)
+	if err != nil {
+		return err
+	}
+	if err := positional(fs.Args(), 1, "IMAGE"); err != nil {
+		return err
+	}
+	l, err := load(fs.Arg(0), sel)
+	if err != nil {
+		return err
+	}
+	w := stdout
+	if !sel.set && len(l.locs) > 0 {
+		fmt.Fprintf(w, "bootable images:  %d\n", len(l.locs))
+		for i, loc := range l.locs {
+			fmt.Fprintf(w, "  #%d offset %#x end %#x, %s, stored %#x, padding after %#x\n",
+				i+1, loc.Offset, loc.End, loc.Startup.Compress, loc.Startup.StoredSize, l.padAfter(i))
+		}
+		fmt.Fprintf(w, "image #%d:\n", l.index+1)
+	}
+	img := l.img
+	if s := img.Startup; s != nil {
+		fmt.Fprintf(w, "startup header:   offset %#x, %s endian, machine %d\n", img.StartupOffset, s.Endian, s.Machine)
+		fmt.Fprintf(w, "  compression:    %s%s\n", s.Compress, map[bool]string{true: " (gzip framing)"}[img.GzipFramed])
+		fmt.Fprintf(w, "  startup_size:   %#x\n  stored_size:    %#x\n  imagefs_size:   %#x\n", s.StartupSize, s.StoredSize, s.ImagefsSize)
+		fmt.Fprintf(w, "  ram_paddr:      %#x\n  ram_size:       %#x\n  image_paddr:    %#x\n", s.RamPaddr, s.RamSize, s.ImagePaddr)
+		if c, ok := img.StartupChecksum(); ok {
+			fmt.Fprintf(w, "  checksum:       %s\n", checksumText(c))
+		}
+		if ed, err := qnxifs.NewEditor(img); err == nil {
+			fmt.Fprintf(w, "  slack:          %s\n", slackText(ed))
+		}
+	} else {
+		fmt.Fprintln(w, "startup header:   none (bare imagefs)")
+	}
+	h := img.Header
+	fmt.Fprintf(w, "image header:     offset %#x, %s endian, flags %#x\n", img.HeaderOffset, img.Endian, h.Flags)
+	fmt.Fprintf(w, "  image_size:     %#x\n  hdr_dir_size:   %#x\n  dir_offset:     %#x\n", h.ImageSize, h.HdrDirSize, h.DirOffset)
+	fmt.Fprintf(w, "  mountpoint:     %q\n  boot_ino:       %v\n  script_ino:     %d\n", h.Mountpoint, h.BootIno, h.ScriptIno)
+	if c, ok := img.ImageChecksum(); ok {
+		fmt.Fprintf(w, "  checksum:       %s\n", checksumText(c))
+	}
+	counts := map[qnxifs.EntryKind]int{}
+	for _, e := range img.Entries {
+		counts[e.Kind]++
+	}
+	fmt.Fprintf(w, "entries:          %d", len(img.Entries))
+	for k := qnxifs.KindDir; k <= qnxifs.KindSocket; k++ {
+		if counts[k] > 0 {
+			fmt.Fprintf(w, ", %s %d", k, counts[k])
+		}
+	}
+	fmt.Fprintf(w, "\nomitted dirents:  %d\n", len(img.Omitted))
+	return nil
+}
+
+// slackText describes room for growth before following data.
+func slackText(ed *qnxifs.Editor) string {
+	s, bounded := ed.Slack()
+	if !bounded {
+		return "unbounded (image ends at end of file)"
+	}
+	return fmt.Sprintf("%d bytes of padding before following data", s)
+}
+
+func checksumText(c qnxifs.Checksums) string {
+	state := "valid"
+	if !c.Valid() {
+		state = "INVALID"
+	}
+	return fmt.Sprintf("stored %#08x computed %#08x (%s)", c.Stored, c.Computed, state)
+}
+
+func modeString(e *qnxifs.Entry) string {
+	t := map[qnxifs.EntryKind]byte{
+		qnxifs.KindDir: 'd', qnxifs.KindFile: '-', qnxifs.KindSymlink: 'l', qnxifs.KindChar: 'c',
+		qnxifs.KindBlock: 'b', qnxifs.KindFifo: 'p', qnxifs.KindNamed: 'n', qnxifs.KindSocket: 's',
+	}[e.Kind]
+	b := []byte{t}
+	const rwx = "rwxrwxrwx"
+	for i := 0; i < 9; i++ {
+		if e.Mode&(1<<(8-i)) != 0 {
+			b = append(b, rwx[i])
+		} else {
+			b = append(b, '-')
+		}
+	}
+	return string(b)
+}
+
+func cmdLs(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	fs, err := cmdFlags("ls", args, sel, stderr, nil)
+	if err != nil {
+		return err
+	}
+	if err := positional(fs.Args(), 1, "IMAGE"); err != nil {
+		return err
+	}
+	l, err := load(fs.Arg(0), sel)
+	if err != nil {
+		return err
+	}
+	img := l.img
+	for i := range img.Entries {
+		e := &img.Entries[i]
+		size, off := "", ""
+		if e.Kind == qnxifs.KindFile {
+			size, off = fmt.Sprint(e.Size), fmt.Sprintf("%#x", e.Offset)
+		}
+		name := "/" + e.Path
+		if e.Kind == qnxifs.KindSymlink {
+			name += " -> " + e.Target
+		}
+		fmt.Fprintf(stdout, "%s %5d %5d %10s %10s %s\n", modeString(e), e.UID, e.GID, size, off, name)
+	}
+	return nil
+}
+
+func cmdCat(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	fs, err := cmdFlags("cat", args, sel, stderr, nil)
+	if err != nil {
+		return err
+	}
+	if err := positional(fs.Args(), 2, "IMAGE PATH"); err != nil {
+		return err
+	}
+	l, err := load(fs.Arg(0), sel)
+	if err != nil {
+		return err
+	}
+	ed, err := qnxifs.NewEditor(l.img)
+	if err != nil {
+		return err
+	}
+	data, err := ed.ReadFile(fs.Arg(1))
+	if err != nil {
+		return pathHint(err, fs.Arg(1))
+	}
+	_, err = stdout.Write(data)
+	return err
+}
+
+// safePath maps an image path below dir or reports why not.
+func safePath(dir, p string) (string, error) {
+	if p == "" {
+		return dir, nil
+	}
+	if strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\\:\x00") {
+		return "", fmt.Errorf("unsafe path %q", p)
+	}
+	for _, part := range strings.Split(p, "/") {
+		if part == ".." || part == "." || part == "" {
+			return "", fmt.Errorf("unsafe path %q", p)
+		}
+	}
+	out := filepath.Join(dir, filepath.FromSlash(p))
+	rel, err := filepath.Rel(dir, out)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("unsafe path %q", p)
+	}
+	return out, nil
+}
+
+// pathHint explains MSYS path rewriting on lookup failures.
+func pathHint(err error, p string) error {
+	if errors.Is(err, qnxifs.ErrNotFound) && strings.Contains(p, ":") {
+		return fmt.Errorf("%w (Git Bash rewrote a leading-slash path? write it without the leading /)", err)
+	}
+	return err
+}
+
+func cmdExtract(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	fs, err := cmdFlags("extract", args, sel, stderr, nil)
+	if err != nil {
+		return err
+	}
+	if err := positional(fs.Args(), 2, "IMAGE DIR"); err != nil {
+		return err
+	}
+	l, err := load(fs.Arg(0), sel)
+	if err != nil {
+		return err
+	}
+	img, dir := l.img, fs.Arg(1)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	files, skipped := 0, 0
+	for i := range img.Entries {
+		e := &img.Entries[i]
+		target, err := safePath(dir, e.Path)
+		if err != nil {
+			fmt.Fprintf(stderr, "skipping: %v\n", err)
+			skipped++
+			continue
+		}
+		switch e.Kind {
+		case qnxifs.KindDir:
+			err = os.MkdirAll(target, 0o755)
+		case qnxifs.KindFile:
+			data, ok := img.FileBytes(e)
+			if !ok {
+				return fmt.Errorf("%s: data out of bounds", e.Path)
+			}
+			if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
+				err = os.WriteFile(target, data, os.FileMode(e.Mode&0o755|0o600))
+			}
+			files++
+		case qnxifs.KindSymlink:
+			fmt.Fprintf(stderr, "skipping symlink /%s -> %s\n", e.Path, e.Target)
+			skipped++
+		default:
+			fmt.Fprintf(stderr, "skipping %s /%s\n", e.Kind, e.Path)
+			skipped++
+		}
+		if err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(stdout, "extracted %d files to %s, skipped %d entries\n", files, dir, skipped)
+	return nil
+}
+
+// outputFlags are shared by editing commands.
+type outputFlags struct {
+	out      string
+	noBackup bool
+}
+
+func (o *outputFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&o.out, "o", "", "output file (default: edit IMAGE in place)")
+	fs.BoolVar(&o.noBackup, "no-backup", false, "do not keep IMAGE.bak on in-place edits")
+}
+
+// save writes data to OUT or atomically over image.
+func (o *outputFlags) save(image string, data []byte, stdout io.Writer) error {
+	if o.out != "" {
+		if err := os.WriteFile(o.out, data, 0o644); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "wrote %s (%d bytes)\n", o.out, len(data))
+		return nil
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(image), filepath.Base(image)+".tmp*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(name)
+		return err
+	}
+	if !o.noBackup {
+		if err := os.Rename(image, image+".bak"); err != nil {
+			os.Remove(name)
+			return err
+		}
+	}
+	if err := os.Rename(name, image); err != nil {
+		if !o.noBackup {
+			os.Rename(image+".bak", image)
+		}
+		os.Remove(name)
+		return err
+	}
+	fmt.Fprintf(stdout, "wrote %s (%d bytes)", image, len(data))
+	if !o.noBackup {
+		fmt.Fprintf(stdout, ", backup %s.bak", image)
+	}
+	fmt.Fprintln(stdout)
+	return nil
+}
+
+// editSession is an editor over the selected image of a file.
+type editSession struct {
+	*qnxifs.Editor
+	l *loaded
+}
+
+func openForEdit(image string, sel *imageFlag) (*editSession, error) {
+	l, err := load(image, sel)
+	if err != nil {
+		return nil, err
+	}
+	ed, err := qnxifs.NewEditor(l.img)
+	if err != nil {
+		return nil, err
+	}
+	return &editSession{ed, l}, nil
+}
+
+// finish builds the whole file, reports sizes and saves it.
+func (s *editSession) finish(image string, o *outputFlags, stdout io.Writer) error {
+	name := "image"
+	if s.l.index >= 0 {
+		name = fmt.Sprintf("image #%d", s.l.index+1)
+	}
+	data, err := s.Bytes()
+	if errors.Is(err, qnxifs.ErrNoSpace) {
+		return fmt.Errorf("%s does not fit before the data that follows it: %w; nothing written", name, err)
+	}
+	if err != nil {
+		return err
+	}
+	if st := s.l.img.Startup; st != nil {
+		n, _ := s.StoredSize()
+		fmt.Fprintf(stdout, "%s: stored size %#x -> %#x (%+d bytes)", name, st.StoredSize, n, n-st.StoredSize)
+		if r, total := s.ReusedChunks(); total > 0 {
+			fmt.Fprintf(stdout, ", reused %d of %d compressed chunks", r, total)
+		}
+		fmt.Fprintf(stdout, ", slack %s\n", slackText(s.Editor))
+	}
+	return o.save(image, data, stdout)
+}
+
+func cmdRm(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	var recursive bool
+	var o outputFlags
+	fs, err := cmdFlags("rm", args, sel, stderr, func(fs *flag.FlagSet) {
+		fs.BoolVar(&recursive, "r", false, "remove directories and their contents")
+		o.register(fs)
+	})
+	if err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return usageError("expected IMAGE PATH...")
+	}
+	image := fs.Arg(0)
+	ed, err := openForEdit(image, sel)
+	if err != nil {
+		return err
+	}
+	for _, p := range fs.Args()[1:] {
+		if recursive {
+			n, err := ed.DeleteTree(p)
+			if err != nil {
+				return pathHint(err, p)
+			}
+			fmt.Fprintf(stdout, "removed %s (%d entries)\n", p, n)
+		} else {
+			if err := ed.Delete(p); err != nil {
+				if errors.Is(err, qnxifs.ErrDirNotEmpty) {
+					return fmt.Errorf("%w (use -r)", err)
+				}
+				return pathHint(err, p)
+			}
+			fmt.Fprintf(stdout, "removed %s\n", p)
+		}
+	}
+	return ed.finish(image, &o, stdout)
+}
+
+func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
+	var o outputFlags
+	fs, err := cmdFlags("replace", args, sel, stderr, o.register)
+	if err != nil {
+		return err
+	}
+	if fs.NArg() != 3 {
+		return usageError("expected IMAGE PATH FILE")
+	}
+	image, path := fs.Arg(0), fs.Arg(1)
+	content, err := os.ReadFile(fs.Arg(2))
+	if err != nil {
+		return err
+	}
+	ed, err := openForEdit(image, sel)
+	if err != nil {
+		return err
+	}
+	info, err := ed.Replace(path, content)
+	if err != nil {
+		return pathHint(err, path)
+	}
+	if info.InPlace {
+		fmt.Fprintf(stdout, "replaced %s in place at %#x (%d -> %d bytes)\n", path, info.NewOffset, info.OldSize, info.NewSize)
+	} else {
+		fmt.Fprintf(stdout, "replaced %s: moved %#x -> %#x (%d -> %d bytes)\n", path, info.OldOffset, info.NewOffset, info.OldSize, info.NewSize)
+	}
+	if info.BootFile {
+		fmt.Fprintf(stderr, "warning: %s is a boot file; executables run in place (XIP) and may depend on their address\n", path)
+	}
+	return ed.finish(image, &o, stdout)
+}

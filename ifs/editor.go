@@ -1,0 +1,643 @@
+package ifs
+
+import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+)
+
+// Editor errors, matched with errors.Is.
+var (
+	ErrNotFound    = errors.New("entry not found")
+	ErrNotFile     = errors.New("entry is not a regular file")
+	ErrDirNotEmpty = errors.New("directory is not empty")
+	ErrTooLarge    = errors.New("content too large for image")
+	ErrNoSpace     = errors.New("image grew beyond the padding before following data")
+)
+
+var errDeleteRoot = errors.New("cannot delete the root directory")
+
+// Dirent field offsets of struct image_file.
+const (
+	direntOffsetField = attrSize
+	direntSizeField   = attrSize + 4
+	inoNumberMask     = 0x0fffffff
+)
+
+// ReplaceInfo describes where replaced content was written.
+type ReplaceInfo struct {
+	InPlace              bool // content written into the old extent
+	OldOffset, NewOffset int  // relative to image header
+	OldSize, NewSize     int
+	BootFile             bool // listed in BootIno or ScriptIno
+}
+
+// Editor edits an IFS image in memory without moving untouched data.
+//
+// Edits never move data of other entries, the dirent area or
+// DirOffset. Bytes re-emits the container with the original
+// compression and patched startup header fields.
+type Editor struct {
+	orig []byte // original container, immutable
+
+	boot             bool
+	startup          StartupHeader
+	startupOff       int
+	startupEnd       int
+	storedEnd        int
+	tail             []byte // uncompressed: stored bytes after the region
+	comp             Compress
+	gz               bool
+	startupValid     bool
+	origRegionLength int
+	origRegion       []byte      // original uncompressed region
+	chunks           []origChunk // nil: no chunk reuse
+
+	pre, fs, post []byte // region = pre + image(ImageSize) + post
+	endian        Endian
+	limits        Limits
+
+	view  *Image
+	dirty bool
+	enc   *encoded // cached stored bytes, nil when stale
+}
+
+// encoded is the stored form of the current region.
+type encoded struct {
+	stored         []byte
+	reused, chunks int
+}
+
+// OpenEditor parses data and returns an editor for it.
+func OpenEditor(data []byte) (*Editor, error) {
+	img, err := Parse(data)
+	if errors.Is(err, ErrBadStartupHeader) {
+		// Bare imagefs behind unrelated bytes.
+		if bare, e2 := ParseImagefs(data); e2 == nil {
+			img, err = bare, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return NewEditor(img)
+}
+
+// NewEditor returns an editor over a private copy of img.
+//
+// Bytes before the startup header, earlier images included, are kept.
+func NewEditor(img *Image) (*Editor, error) {
+	if img == nil || img.source == nil {
+		return nil, errors.New("qnxifs: nil image")
+	}
+	ed := &Editor{
+		orig:   bytes.Clone(img.source),
+		endian: img.Endian,
+		limits: DefaultLimits(),
+	}
+	ed.limits.MaxEntries = max(ed.limits.MaxEntries, len(img.Entries)+len(img.Omitted)+1)
+	ed.limits.MaxMountpointLen = max(ed.limits.MaxMountpointLen, len(img.Header.RawMountpoint))
+	hdr, size := img.HeaderOffset, img.Header.ImageSize
+	if hdr < 0 || hdr+size > len(img.Filesystem) {
+		return nil, ErrBadOffset
+	}
+
+	var region []byte
+	regionHdr := hdr
+	if img.Startup == nil {
+		region = ed.orig
+	} else {
+		ed.boot = true
+		ed.startup = *img.Startup
+		ed.startupOff = img.StartupOffset
+		ed.startupEnd = img.StartupOffset + img.Startup.StartupSize
+		ed.storedEnd = img.StartupOffset + img.Startup.StoredSize
+		ed.comp = img.Startup.Compress
+		ed.gz = img.GzipFramed
+		if c, ok := img.StartupChecksum(); ok && c.Valid() {
+			ed.startupValid = true
+		}
+		if ed.storedEnd > len(ed.orig) || ed.startupEnd > ed.storedEnd {
+			return nil, ErrBadStartupHeader
+		}
+		if ed.comp == CompressNone {
+			fsEnd := len(img.Filesystem)
+			if fsEnd < ed.startupEnd || fsEnd > ed.storedEnd || hdr < ed.startupEnd {
+				return nil, ErrBadOffset
+			}
+			region = ed.orig[ed.startupEnd:fsEnd]
+			ed.tail = ed.orig[fsEnd:ed.storedEnd]
+			regionHdr = hdr - ed.startupEnd
+		} else {
+			region = fullRegion(ed.orig[ed.startupEnd:ed.storedEnd], img)
+			ed.chunks = chunkTable(ed.orig[ed.startupEnd:ed.storedEnd], region, ed.comp)
+			if ed.chunks != nil {
+				ed.origRegion = region
+			}
+		}
+	}
+	ed.origRegionLength = len(region)
+	ed.pre = bytes.Clone(region[:regionHdr])
+	ed.fs = bytes.Clone(region[regionHdr : regionHdr+size])
+	ed.post = bytes.Clone(region[regionHdr+size:])
+	if err := ed.commit(ed.fs); err != nil {
+		return nil, err
+	}
+	return ed, nil
+}
+
+// fullRegion decodes the whole compressed region, keeping extra bytes.
+func fullRegion(stored []byte, img *Image) []byte {
+	lim := DefaultLimits()
+	lim.MaxDecompressed = max(lim.MaxDecompressed, len(img.Filesystem))
+	dec, err := DecompressRegion(stored, img.Startup.Compress, lim)
+	if err != nil || !bytes.HasPrefix(dec, img.Filesystem) {
+		return bytes.Clone(img.Filesystem)
+	}
+	return dec
+}
+
+// commit installs fs as the image bytes and refreshes the view.
+func (ed *Editor) commit(fs []byte) error {
+	var buf []byte
+	if ed.boot && ed.comp == CompressNone {
+		buf = append(buf, ed.orig[:ed.startupEnd]...)
+	}
+	buf = append(buf, ed.pre...)
+	hdr := len(buf)
+	buf = append(buf, fs...)
+	buf = append(buf, ed.post...)
+	parts, err := filesystemParts(buf, hdr, ed.limits)
+	if err != nil {
+		return err
+	}
+	v := &Image{
+		HeaderOffset: hdr,
+		Header:       parts.header,
+		Endian:       parts.endian,
+		Entries:      parts.entries,
+		Omitted:      parts.omitted,
+		Filesystem:   buf,
+		source:       buf,
+	}
+	if ed.boot {
+		s := ed.startup
+		v.Startup = &s
+		v.StartupOffset = ed.startupOff
+		v.GzipFramed = ed.gz
+		v.source = ed.orig
+	}
+	ed.fs, ed.view, ed.enc = fs, v, nil
+	return nil
+}
+
+// Image returns the current parsed view; treat it as read-only.
+//
+// For bootable images Startup and RawBytes describe the original
+// container; Bytes applies the size updates.
+func (ed *Editor) Image() *Image { return ed.view }
+
+// Dirty reports whether the image was modified.
+func (ed *Editor) Dirty() bool { return ed.dirty }
+
+func cleanPath(path string) string { return strings.TrimLeft(path, "/") }
+
+func (ed *Editor) lookup(path string) *Entry {
+	p := cleanPath(path)
+	for i := range ed.view.Entries {
+		if ed.view.Entries[i].Path == p {
+			return &ed.view.Entries[i]
+		}
+	}
+	return nil
+}
+
+// Lookup finds an entry by path; a leading "/" is ignored.
+func (ed *Editor) Lookup(path string) (*Entry, bool) {
+	e := ed.lookup(path)
+	return e, e != nil
+}
+
+// ReadFile returns a copy of a regular file's content.
+func (ed *Editor) ReadFile(path string) ([]byte, error) {
+	e := ed.lookup(path)
+	if e == nil {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
+	}
+	if e.Kind != KindFile {
+		return nil, fmt.Errorf("%w: %s", ErrNotFile, path)
+	}
+	b, ok := ed.view.FileBytes(e)
+	if !ok {
+		return nil, ErrBadOffset
+	}
+	return bytes.Clone(b), nil
+}
+
+func isChild(parent, p string) bool {
+	if parent == "" {
+		return p != ""
+	}
+	return strings.HasPrefix(p, parent+"/")
+}
+
+// Delete removes a file, symlink, device or empty directory.
+func (ed *Editor) Delete(path string) error {
+	e := ed.lookup(path)
+	if e == nil {
+		return fmt.Errorf("%w: %s", ErrNotFound, path)
+	}
+	if e.Path == "" {
+		return errDeleteRoot
+	}
+	if e.Kind == KindDir {
+		for i := range ed.view.Entries {
+			if isChild(e.Path, ed.view.Entries[i].Path) {
+				return fmt.Errorf("%w: %s", ErrDirNotEmpty, path)
+			}
+		}
+	}
+	return ed.remove(map[int]bool{e.DirentOffset: true})
+}
+
+// DeleteTree removes an entry and everything under it.
+func (ed *Editor) DeleteTree(path string) (int, error) {
+	e := ed.lookup(path)
+	if e == nil {
+		return 0, fmt.Errorf("%w: %s", ErrNotFound, path)
+	}
+	if e.Path == "" {
+		return 0, errDeleteRoot
+	}
+	set := map[int]bool{e.DirentOffset: true}
+	if e.Kind == KindDir {
+		for i := range ed.view.Entries {
+			if isChild(e.Path, ed.view.Entries[i].Path) {
+				set[ed.view.Entries[i].DirentOffset] = true
+			}
+		}
+	}
+	if err := ed.remove(set); err != nil {
+		return 0, err
+	}
+	return len(set), nil
+}
+
+func overlaps(a, b *Entry) bool {
+	return a.Size > 0 && b.Size > 0 && a.Offset < b.Offset+b.Size && b.Offset < a.Offset+a.Size
+}
+
+// shared reports whether another kept file overlaps e.
+func (ed *Editor) shared(e *Entry, skip map[int]bool) bool {
+	for i := range ed.view.Entries {
+		o := &ed.view.Entries[i]
+		if o.Kind == KindFile && !skip[o.DirentOffset] && overlaps(e, o) {
+			return true
+		}
+	}
+	return false
+}
+
+// remove drops the dirents at the given offsets.
+func (ed *Editor) remove(set map[int]bool) error {
+	h := ed.view.Header
+	o := ed.endian.order()
+	fs := bytes.Clone(ed.fs)
+	var chain []byte
+	pos := h.DirOffset
+	for {
+		if pos+2 > h.HdrDirSize {
+			return ErrUnterminatedDirents
+		}
+		size := int(o.Uint16(fs[pos:]))
+		if size == 0 {
+			break
+		}
+		if !set[pos] {
+			chain = append(chain, fs[pos:pos+size]...)
+		}
+		pos += size
+	}
+	end := pos + 2
+	n := copy(fs[h.DirOffset:], chain)
+	clear(fs[h.DirOffset+n : end])
+
+	for i := range ed.view.Entries {
+		e := &ed.view.Entries[i]
+		if e.Kind != KindFile || !set[e.DirentOffset] || e.Size == 0 {
+			continue
+		}
+		if e.Offset >= h.HdrDirSize && !ed.shared(e, set) {
+			clear(fs[e.Offset : e.Offset+e.Size])
+		}
+	}
+	return ed.finish(fs)
+}
+
+// finish recomputes the image checksum and commits fs.
+func (ed *Editor) finish(fs []byte) error {
+	end := len(fs) - 4
+	ed.endian.order().PutUint32(fs[end:], ChecksumRegion(fs[:end], ed.endian))
+	if err := ed.commit(fs); err != nil {
+		return err
+	}
+	ed.dirty = true
+	return nil
+}
+
+func alignUp(v, a int) int { return (v + a - 1) / a * a }
+
+func (ed *Editor) isBoot(e *Entry) bool {
+	h := ed.view.Header
+	ino := e.Ino & inoNumberMask
+	for _, b := range h.BootIno {
+		if b != 0 && b&inoNumberMask == ino {
+			return true
+		}
+	}
+	return h.ScriptIno != 0 && h.ScriptIno&inoNumberMask == ino
+}
+
+// Replace replaces the content of a regular file.
+func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
+	e := ed.lookup(path)
+	if e == nil {
+		return ReplaceInfo{}, fmt.Errorf("%w: %s", ErrNotFound, path)
+	}
+	if e.Kind != KindFile {
+		return ReplaceInfo{}, fmt.Errorf("%w: %s", ErrNotFile, path)
+	}
+	h := ed.view.Header
+	n := len(content)
+	info := ReplaceInfo{
+		OldOffset: e.Offset, OldSize: e.Size,
+		NewOffset: e.Offset, NewSize: n,
+		BootFile: ed.isBoot(e),
+	}
+	// Extents touching header or dirents are never rewritten.
+	movable := e.Size > 0 && e.Offset >= h.HdrDirSize && !ed.shared(e, map[int]bool{e.DirentOffset: true})
+
+	next, last := h.ImageSize-4, true
+	for i := range ed.view.Entries {
+		o := &ed.view.Entries[i]
+		if o.Kind == KindFile && o.DirentOffset != e.DirentOffset && o.Size > 0 &&
+			o.Offset >= e.Offset && o.Offset < next {
+			next, last = o.Offset, false
+		}
+	}
+	capacity := max(next-e.Offset, 0)
+
+	imageSize := h.ImageSize
+	var fs []byte
+	switch {
+	case n == 0:
+		info.InPlace = true
+		fs = bytes.Clone(ed.fs)
+		if movable {
+			clear(fs[e.Offset : e.Offset+e.Size])
+		}
+	case movable && (n <= capacity || last):
+		info.InPlace = true
+		end := e.Offset + n
+		if end+4 > imageSize {
+			imageSize = alignUp(end, 4) + 4
+		}
+		if imageSize > math.MaxUint32 {
+			return ReplaceInfo{}, ErrTooLarge
+		}
+		fs = make([]byte, imageSize)
+		copy(fs, ed.fs[:h.ImageSize-4])
+		copy(fs[e.Offset:], content)
+		clear(fs[end:max(end, e.Offset+e.Size)])
+	default:
+		align := 4
+		if e.Offset%4096 == 0 && e.Size > 0 {
+			align = 4096
+		}
+		off := alignUp(h.ImageSize-4, align)
+		imageSize = alignUp(off+n, 4) + 4
+		if n > math.MaxUint32 || imageSize > math.MaxUint32 {
+			return ReplaceInfo{}, ErrTooLarge
+		}
+		fs = make([]byte, imageSize)
+		copy(fs, ed.fs[:h.ImageSize-4])
+		copy(fs[off:], content)
+		if movable {
+			clear(fs[e.Offset : e.Offset+e.Size])
+		}
+		info.NewOffset = off
+	}
+	o := ed.endian.order()
+	o.PutUint32(fs[e.DirentOffset+direntOffsetField:], uint32(info.NewOffset))
+	o.PutUint32(fs[e.DirentOffset+direntSizeField:], uint32(n))
+	o.PutUint32(fs[8:], uint32(imageSize))
+	if err := ed.finish(fs); err != nil {
+		return ReplaceInfo{}, err
+	}
+	return info, nil
+}
+
+// Bytes returns the complete container with all edits applied.
+//
+// An unmodified editor returns the original input. The image trailer
+// checksum is always recomputed after edits; the startup one only
+// when it was valid originally.
+//
+// For bootable images, bytes after the image keep their absolute
+// offset when any exist: growth consumes leading 0xFF/0x00 padding
+// (ErrNoSpace when it is too short) and shrinkage inserts filler.
+// An image ending at EOF, or a bare imagefs, may change the length.
+func (ed *Editor) Bytes() ([]byte, error) {
+	if !ed.dirty {
+		return bytes.Clone(ed.orig), nil
+	}
+	if !ed.boot {
+		return ed.region(), nil
+	}
+	e, err := ed.encode()
+	if err != nil {
+		return nil, err
+	}
+	stored := e.stored
+	delta := len(ed.pre) + len(ed.fs) + len(ed.post) - ed.origRegionLength
+	suffix, err := ed.suffix(ed.startup.StartupSize + len(stored) - ed.startup.StoredSize)
+	if err != nil {
+		return nil, err
+	}
+
+	sec := bytes.Clone(ed.orig[ed.startupOff:ed.startupEnd])
+	so := ed.startup.Endian.order()
+	put := func(at int, v int) error {
+		if v < 0 || v > math.MaxUint32 {
+			return ErrTooLarge
+		}
+		so.PutUint32(sec[at:], uint32(v))
+		return nil
+	}
+	if ed.startup.ImagefsSize != 0 {
+		if err := put(44, int(ed.startup.ImagefsSize)+delta); err != nil {
+			return nil, err
+		}
+	}
+	if err := put(36, ed.startup.StartupSize+len(stored)); err != nil {
+		return nil, err
+	}
+	if delta > 0 {
+		if err := put(28, int(ed.startup.RamSize)+delta); err != nil {
+			return nil, err
+		}
+	}
+	if ed.startupValid {
+		end := ed.startup.StartupSize - 4
+		so.PutUint32(sec[end:], ChecksumRegion(sec[:end], ed.startup.Endian))
+	}
+
+	out := make([]byte, 0, ed.startupOff+len(sec)+len(stored)+len(suffix))
+	out = append(out, ed.orig[:ed.startupOff]...)
+	out = append(out, sec...)
+	out = append(out, stored...)
+	return append(out, suffix...), nil
+}
+
+// region returns pre + fs + post as a new slice.
+func (ed *Editor) region() []byte {
+	region := make([]byte, 0, len(ed.pre)+len(ed.fs)+len(ed.post))
+	region = append(region, ed.pre...)
+	region = append(region, ed.fs...)
+	return append(region, ed.post...)
+}
+
+// encode returns the stored region bytes, cached until the next edit.
+func (ed *Editor) encode() (*encoded, error) {
+	if ed.enc != nil {
+		return ed.enc, nil
+	}
+	e := &encoded{chunks: len(ed.chunks)}
+	var err error
+	switch {
+	case !ed.dirty:
+		e.stored, e.reused = ed.orig[ed.startupEnd:ed.storedEnd], len(ed.chunks)
+	case ed.comp == CompressNone:
+		e.stored = append(ed.region(), ed.tail...)
+	case ed.chunks != nil:
+		codec, _ := codecFor(ed.comp)
+		e.stored, e.reused, err = reuseChain(ed.region(), ed.origRegion, ed.chunks, codec)
+	default:
+		e.stored, err = compressRegion(ed.region(), ed.comp, ed.gz)
+	}
+	if err != nil {
+		return nil, err
+	}
+	ed.enc = e
+	return e, nil
+}
+
+// fillRun returns the filler byte and length of the padding run.
+func fillRun(s []byte) (byte, int) {
+	if len(s) == 0 || s[0] != 0xFF && s[0] != 0x00 {
+		return 0xFF, 0
+	}
+	n := 1
+	for n < len(s) && s[n] == s[0] {
+		n++
+	}
+	// A big-endian startup magic begins with 0x00.
+	if s[0] == 0 && isStartupMagic(s[n-1:]) {
+		n--
+	}
+	if n == 0 {
+		return 0xFF, 0
+	}
+	return s[0], n
+}
+
+// suffix returns the bytes after the image for a growth of g.
+func (ed *Editor) suffix(g int) ([]byte, error) {
+	s := ed.orig[ed.storedEnd:]
+	if len(s) == 0 {
+		return nil, nil
+	}
+	fill, pad := fillRun(s)
+	switch {
+	case g > pad:
+		return nil, fmt.Errorf("%w: need %d bytes, %d available", ErrNoSpace, g, pad)
+	case g >= 0:
+		return s[g:], nil
+	}
+	return append(bytes.Repeat([]byte{fill}, -g), s...), nil
+}
+
+// StoredSize returns the stored image size Bytes would write.
+//
+// For bootable images it is the new stored_size; for a bare
+// imagefs, the image_size.
+func (ed *Editor) StoredSize() (int, error) {
+	if !ed.boot {
+		return ed.view.Header.ImageSize, nil
+	}
+	e, err := ed.encode()
+	if err != nil {
+		return 0, err
+	}
+	return ed.startup.StartupSize + len(e.stored), nil
+}
+
+// Slack reports padding left for growth before following data.
+//
+// bounded is false when the image ends at EOF or is a bare
+// imagefs. A negative value means Bytes fails with ErrNoSpace.
+func (ed *Editor) Slack() (available int, bounded bool) {
+	if !ed.boot || ed.storedEnd == len(ed.orig) {
+		return 0, false
+	}
+	_, pad := fillRun(ed.orig[ed.storedEnd:])
+	n, err := ed.StoredSize()
+	if err != nil {
+		return pad, true
+	}
+	return pad - (n - ed.startup.StoredSize), true
+}
+
+// ReusedChunks reports original LZO/UCL chunks kept verbatim.
+//
+// total is zero when chunk reuse is unavailable.
+func (ed *Editor) ReusedChunks() (reused, total int) {
+	if !ed.boot {
+		return 0, 0
+	}
+	e, err := ed.encode()
+	if err != nil {
+		return 0, len(ed.chunks)
+	}
+	return e.reused, e.chunks
+}
+
+// compressRegion encodes region like the original stored region.
+func compressRegion(region []byte, c Compress, gz bool) ([]byte, error) {
+	switch c {
+	case CompressZlib:
+		var b bytes.Buffer
+		if gz {
+			w, _ := gzip.NewWriterLevel(&b, gzip.BestCompression)
+			w.Write(region)
+			if err := w.Close(); err != nil {
+				return nil, err
+			}
+		} else {
+			w, _ := zlib.NewWriterLevel(&b, zlib.BestCompression)
+			w.Write(region)
+			if err := w.Close(); err != nil {
+				return nil, err
+			}
+		}
+		return b.Bytes(), nil
+	case CompressLzo, CompressUcl:
+		codec, _ := codecFor(c)
+		return chunkChain(region, codec)
+	}
+	return nil, &UnknownCompressionError{Flags: uint8(c) << 2}
+}

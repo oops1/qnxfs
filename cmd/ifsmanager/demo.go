@@ -1,0 +1,192 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"strings"
+
+	qnxifs "github.com/oops1/qnxfs/ifs"
+)
+
+// DemoEntry — запись синтетического образа.
+type DemoEntry struct {
+	Path   string
+	Mode   uint32
+	Ino    uint32
+	Data   []byte // файл
+	Target string // ссылка
+	Dev    uint32 // устройство
+	Rdev   uint32
+}
+
+var le = binary.LittleEndian
+
+func align4(n int) int { return (n + 3) &^ 3 }
+
+// BuildImagefs собирает голый little-endian imagefs без сжатия.
+func BuildImagefs(entries []DemoEntry, mountpoint string, bootIno, scriptIno uint32, mtime uint32) []byte {
+	hdrLen := align4(qnxifs.ImageHeaderSize + len(mountpoint) + 1)
+	sizeOf := func(e DemoEntry) int {
+		switch e.Mode & qnxifs.SIfmt {
+		case qnxifs.SIfreg:
+			return align4(32 + len(e.Path) + 1)
+		case qnxifs.SIfdir:
+			return align4(24 + len(e.Path) + 1)
+		case qnxifs.SIflnk:
+			return align4(28 + len(e.Path) + 1 + len(e.Target) + 1)
+		default:
+			return align4(32 + len(e.Path) + 1)
+		}
+	}
+	dirLen := 0
+	for _, e := range entries {
+		dirLen += sizeOf(e)
+	}
+	hdrDirSize := hdrLen + dirLen + 4
+	offsets := make([]int, len(entries))
+	cur := hdrDirSize
+	for i, e := range entries {
+		if e.Mode&qnxifs.SIfmt == qnxifs.SIfreg {
+			offsets[i] = cur
+			cur = align4(cur + len(e.Data))
+		}
+	}
+	imageSize := cur + 4
+	fs := make([]byte, imageSize)
+
+	copy(fs, qnxifs.ImageSignature)
+	fs[7] = 0 // little-endian
+	le.PutUint32(fs[8:], uint32(imageSize))
+	le.PutUint32(fs[12:], uint32(hdrDirSize))
+	le.PutUint32(fs[16:], uint32(hdrLen))
+	le.PutUint32(fs[20:], bootIno)
+	le.PutUint32(fs[36:], scriptIno)
+	copy(fs[qnxifs.ImageHeaderSize:], mountpoint)
+
+	pos := hdrLen
+	for i, e := range entries {
+		size := sizeOf(e)
+		d := fs[pos : pos+size]
+		le.PutUint16(d[0:], uint16(size))
+		le.PutUint32(d[4:], e.Ino)
+		le.PutUint32(d[8:], e.Mode)
+		le.PutUint32(d[20:], mtime)
+		switch e.Mode & qnxifs.SIfmt {
+		case qnxifs.SIfreg:
+			le.PutUint32(d[24:], uint32(offsets[i]))
+			le.PutUint32(d[28:], uint32(len(e.Data)))
+			copy(d[32:], e.Path)
+			copy(fs[offsets[i]:], e.Data)
+		case qnxifs.SIfdir:
+			copy(d[24:], e.Path)
+		case qnxifs.SIflnk:
+			le.PutUint16(d[24:], uint16(len(e.Path)+1))
+			le.PutUint16(d[26:], uint16(len(e.Target)+1))
+			copy(d[28:], e.Path)
+			copy(d[28+len(e.Path)+1:], e.Target)
+		default:
+			le.PutUint32(d[24:], e.Dev)
+			le.PutUint32(d[28:], e.Rdev)
+			copy(d[32:], e.Path)
+		}
+		pos += size
+	}
+	sum := qnxifs.ChecksumRegion(fs[:imageSize-4], qnxifs.LittleEndian)
+	le.PutUint32(fs[imageSize-4:], sum)
+	return fs
+}
+
+// WrapStartup добавляет startup-заголовок без сжатия.
+func WrapStartup(fs []byte) []byte {
+	const startupSize = 256
+	out := make([]byte, startupSize, startupSize+len(fs))
+	copy(out, []byte{0xEB, 0x7E, 0xFF, 0x00})
+	le.PutUint16(out[4:], 1)  // version
+	out[6] = 0                // flags1: LE, без сжатия
+	le.PutUint16(out[8:], 64) // header_size
+	le.PutUint16(out[10:], 3) // machine
+	le.PutUint32(out[12:], 0x0010_0100)
+	le.PutUint32(out[20:], 0x0010_0000)
+	le.PutUint32(out[24:], 0x0010_0000)
+	le.PutUint32(out[28:], 0x0040_0000)
+	le.PutUint32(out[32:], startupSize)
+	le.PutUint32(out[36:], uint32(startupSize+len(fs)))
+	le.PutUint32(out[40:], 0x0010_0000+startupSize)
+	le.PutUint32(out[44:], uint32(len(fs)))
+	copy(out[64:], "QNX demo startup code")
+	sum := qnxifs.ChecksumRegion(out[:startupSize-4], qnxifs.LittleEndian)
+	le.PutUint32(out[startupSize-4:], sum)
+	return append(out, fs...)
+}
+
+func demoBinary(n int, seed uint32) []byte {
+	b := make([]byte, n)
+	copy(b, "\x7fELF\x01\x01\x01")
+	x := seed
+	for i := 24; i < n; i++ {
+		x = x*1664525 + 1013904223
+		b[i] = byte(x >> 24)
+	}
+	if n >= 24 {
+		copy(b[16:], []byte{2, 0, 62, 0, 1, 0, 0, 0}) // EXEC, x86-64
+	}
+	return b
+}
+
+// DemoEntries — содержимое встроенного демо-образа.
+func DemoEntries() []DemoEntry {
+	script := "[virtual=x86_64,multiboot] .bootstrap = {\n" +
+		"    startup-x86 -v\n    PATH=/proc/boot procnto-smp-instr\n}\n" +
+		"[+script] .script = {\n    devc-con -n2 &\n    reopen /dev/con1\n    [+session] sh &\n}\n"
+	hosts := "127.0.0.1   localhost\n192.168.1.10 target\n"
+	passwd := "root::0:0:Superuser:/root:/bin/sh\n"
+	motd := "Добро пожаловать в демо-образ QNX!\nЭтот файл — проверка текста UTF-8.\n"
+	readme := strings.Repeat("Строка журнала загрузки.\n", 40)
+	return []DemoEntry{
+		{Path: "", Mode: 0o040755, Ino: 1},
+		{Path: "proc", Mode: 0o040755, Ino: 2},
+		{Path: "proc/boot", Mode: 0o040755, Ino: 3},
+		{Path: "proc/boot/procnto-smp-instr", Mode: 0o100755, Ino: 10, Data: demoBinary(9000, 1)},
+		{Path: "proc/boot/.script", Mode: 0o100644, Ino: 11, Data: []byte(script)},
+		{Path: "proc/boot/libc.so.6", Mode: 0o100755, Ino: 12, Data: demoBinary(70000, 2)},
+		{Path: "proc/boot/libc.so", Mode: 0o120777, Ino: 13, Target: "libc.so.6"},
+		{Path: "proc/boot/devc-con", Mode: 0o100755, Ino: 14, Data: demoBinary(3000, 3)},
+		{Path: "etc", Mode: 0o040755, Ino: 4},
+		{Path: "etc/hosts", Mode: 0o100644, Ino: 20, Data: []byte(hosts)},
+		{Path: "etc/passwd", Mode: 0o100600, Ino: 21, Data: []byte(passwd)},
+		{Path: "etc/motd", Mode: 0o100644, Ino: 22, Data: []byte(motd)},
+		{Path: "dev/con1", Mode: 0o020666, Ino: 30, Dev: 1, Rdev: 0x0401},
+		{Path: "dev/hd0", Mode: 0o060640, Ino: 31, Dev: 1, Rdev: 0x0800},
+		{Path: "usr/share/doc/boot.log", Mode: 0o100444, Ino: 40, Data: []byte(readme)},
+		{Path: "bin/sh", Mode: 0o120777, Ino: 41, Target: "/proc/boot/ksh"},
+		{Path: "tmp", Mode: 0o041777, Ino: 5},
+	}
+}
+
+// DemoImage — встроенный образ: startup + imagefs.
+func DemoImage() []byte {
+	fs := BuildImagefs(DemoEntries(), "/", 10, 11, 1714557600)
+	return WrapStartup(fs)
+}
+
+// DemoPadding — заполнитель 0xFF между образами демо-контейнера.
+const DemoPadding = 2048
+
+// DemoEntries2 — второй образ контейнера.
+func DemoEntries2() []DemoEntry {
+	return []DemoEntry{
+		{Path: "", Mode: 0o040755, Ino: 1},
+		{Path: "proc/boot/procnto-instr", Mode: 0o100755, Ino: 10, Data: demoBinary(6000, 7)},
+		{Path: "proc/boot/.script", Mode: 0o100644, Ino: 11, Data: []byte("[+script] .script = {\n    display_msg Образ восстановления\n}\n")},
+		{Path: "etc/version", Mode: 0o100644, Ino: 12, Data: []byte("recovery 2.1\n")},
+	}
+}
+
+// DemoContainer — файл с двумя загрузочными образами без сжатия.
+func DemoContainer() []byte {
+	first := WrapStartup(BuildImagefs(DemoEntries(), "/", 10, 11, 1714557600))
+	second := WrapStartup(BuildImagefs(DemoEntries2(), "/", 10, 11, 1714557600))
+	out := append([]byte(nil), first...)
+	out = append(out, bytes.Repeat([]byte{0xFF}, DemoPadding)...)
+	return append(out, second...)
+}

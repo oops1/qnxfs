@@ -1,0 +1,9 @@
+# local agent rules
+/AGENTS.md
+/CLAUDE.md
+# build output
+*.exe
+*.syso
+/dist/
+# screenshots of private images
+/docs/shots*/

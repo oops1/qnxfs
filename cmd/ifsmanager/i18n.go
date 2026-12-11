@@ -1,0 +1,356 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"sync/atomic"
+
+	"github.com/oops1/headless-gui/v4/widget"
+)
+
+// Lang — язык интерфейса.
+type Lang int32
+
+const (
+	LangRU Lang = iota
+	LangEN
+)
+
+var curLang atomic.Int32
+
+// CurrentLang — текущий язык интерфейса.
+func CurrentLang() Lang { return Lang(curLang.Load()) }
+
+// Code — код языка для конфига и флага.
+func (l Lang) Code() string {
+	if l == LangEN {
+		return "en"
+	}
+	return "ru"
+}
+
+// ParseLang разбирает "ru"/"en" и теги вида "ru-RU".
+func ParseLang(s string) (Lang, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch {
+	case s == "ru" || strings.HasPrefix(s, "ru-") || strings.HasPrefix(s, "ru_"):
+		return LangRU, true
+	case s == "en" || strings.HasPrefix(s, "en-") || strings.HasPrefix(s, "en_"):
+		return LangEN, true
+	}
+	return LangRU, false
+}
+
+// LangFromSystem: русский для русской ОС, иначе английский.
+func LangFromSystem(tags []string) Lang {
+	if len(tags) > 0 {
+		if l, ok := ParseLang(tags[0]); ok && l == LangRU {
+			return LangRU
+		}
+	}
+	return LangEN
+}
+
+// SetLang переключает язык приложения и движка.
+func SetLang(l Lang) {
+	curLang.Store(int32(l))
+	widget.SetLanguage(strings.ToUpper(l.Code()))
+}
+
+// T — строка по ключу на текущем языке.
+func T(key string) string {
+	s, ok := texts[key]
+	if !ok {
+		return key
+	}
+	return s[CurrentLang()]
+}
+
+// Tf — T с подстановкой как в fmt.Sprintf.
+func Tf(key string, args ...any) string { return fmt.Sprintf(T(key), args...) }
+
+// Errf — ошибка с локализованным шаблоном (%w допустим).
+func Errf(key string, args ...any) error { return fmt.Errorf(T(key), args...) }
+
+// texts: ключ → {русский, английский}.
+var texts = map[string][2]string{
+	"app.name": {"IFS Manager", "IFS Manager"},
+
+	"menu.file":      {"Файл", "File"},
+	"menu.edit":      {"Правка", "Edit"},
+	"menu.extract":   {"Извлечение", "Extract"},
+	"menu.image":     {"Образ", "Image"},
+	"menu.view":      {"Вид", "View"},
+	"menu.theme":     {"Тема", "Theme"},
+	"menu.lang":      {"Язык", "Language"},
+	"menu.noImage":   {"Образ не открыт", "No image open"},
+	"menu.bareImage": {"Голый imagefs — один образ", "Bare imagefs — single image"},
+	"theme.system":   {"Системная", "System"},
+	"theme.light":    {"Светлая", "Light"},
+	"theme.dark":     {"Тёмная", "Dark"},
+	"lang.ru":        {"Русский", "Русский"},
+	"lang.en":        {"English", "English"},
+
+	"cmd.open":       {"Открыть образ…", "Open image…"},
+	"cmd.save":       {"Сохранить", "Save"},
+	"cmd.saveAs":     {"Сохранить как…", "Save as…"},
+	"cmd.imageProps": {"Свойства образа", "Image properties"},
+	"cmd.entryProps": {"Свойства файла", "File properties"},
+	"cmd.exit":       {"Выход", "Exit"},
+	"cmd.replace":    {"Заменить файл…", "Replace file…"},
+	"cmd.delete":     {"Удалить…", "Delete…"},
+	"cmd.deleteDir":  {"Удалить каталог…", "Delete folder…"},
+	"cmd.view":       {"Просмотреть", "View"},
+	"cmd.openDir":    {"Открыть", "Open"},
+	"cmd.extract":    {"Извлечь файл…", "Extract file…"},
+	"cmd.extractAll": {"Извлечь всё…", "Extract all…"},
+
+	"tb.open":       {"Открыть", "Open"},
+	"tb.save":       {"Сохранить", "Save"},
+	"tb.view":       {"Просмотр", "View"},
+	"tb.extract":    {"Извлечь", "Extract"},
+	"tb.extractAll": {"Извлечь всё", "Extract all"},
+	"tb.replace":    {"Заменить", "Replace"},
+	"tb.delete":     {"Удалить", "Delete"},
+	"tb.props":      {"Свойства", "Properties"},
+	"tb.up":         {"Вверх", "Up"},
+
+	"tip.open":       {"Открыть образ (Ctrl+O)", "Open image (Ctrl+O)"},
+	"tip.save":       {"Сохранить файл (Ctrl+S)", "Save file (Ctrl+S)"},
+	"tip.saveAs":     {"Сохранить как… (Ctrl+Shift+S)", "Save as… (Ctrl+Shift+S)"},
+	"tip.view":       {"Просмотреть файл (Enter)", "View file (Enter)"},
+	"tip.extract":    {"Извлечь файл (Ctrl+E)", "Extract file (Ctrl+E)"},
+	"tip.extractAll": {"Извлечь всё дерево (Ctrl+Shift+E)", "Extract the whole tree (Ctrl+Shift+E)"},
+	"tip.replace":    {"Заменить содержимое файла (Ctrl+R)", "Replace file contents (Ctrl+R)"},
+	"tip.delete":     {"Удалить запись (Del)", "Delete entry (Del)"},
+	"tip.props":      {"Свойства образа (Ctrl+I)", "Image properties (Ctrl+I)"},
+	"tip.up":         {"На уровень вверх (Backspace)", "Up one level (Backspace)"},
+	"tip.imageSel":   {"Образ в файле: в нём несколько загрузочных образов", "Image in the file: it holds several bootable images"},
+
+	"col.name":   {"Имя", "Name"},
+	"col.type":   {"Тип", "Type"},
+	"col.size":   {"Размер", "Size"},
+	"col.mode":   {"Права", "Mode"},
+	"col.owner":  {"UID/GID", "UID/GID"},
+	"col.mtime":  {"Изменён", "Modified"},
+	"col.offset": {"Смещение", "Offset"},
+	"col.inode":  {"Inode", "Inode"},
+	"col.param":  {"Параметр", "Property"},
+	"col.value":  {"Значение", "Value"},
+	"grid.empty": {"Каталог пуст", "Folder is empty"},
+	"row.items":  {"%d эл.", "%d items"},
+	"row.up":     {"Вверх", "Up"},
+
+	"kind.dir":     {"Каталог", "Folder"},
+	"kind.file":    {"Файл", "File"},
+	"kind.symlink": {"Ссылка", "Symlink"},
+	"kind.char":    {"Симв. устройство", "Char device"},
+	"kind.block":   {"Блочн. устройство", "Block device"},
+	"kind.fifo":    {"FIFO", "FIFO"},
+	"kind.named":   {"Именованный", "Named special"},
+	"kind.socket":  {"Сокет", "Socket"},
+	"kind.unknown": {"Неизвестно", "Unknown"},
+	"type.exec":    {"Программа", "Program"},
+	"type.lib":     {"Библиотека", "Library"},
+	"type.script":  {"Сценарий", "Script"},
+	"type.text":    {"Текст", "Text"},
+	"type.boot":    {"Загрузочный", "Boot file"},
+
+	"unit.B":   {"Б", "B"},
+	"unit.KiB": {"КиБ", "KiB"},
+	"unit.MiB": {"МиБ", "MiB"},
+	"unit.GiB": {"ГиБ", "GiB"},
+	"bytes":    {"%s байт", "%s bytes"},
+	"yes":      {"да", "yes"},
+	"no":       {"нет", "no"},
+
+	"st.hint":       {"Откройте образ: Ctrl+O или перетащите файл в окно", "Open an image: Ctrl+O or drop a file onto the window"},
+	"st.bare":       {"голый imagefs", "bare imagefs"},
+	"st.comp":       {"сжатие: %s", "compression: %s"},
+	"st.entries":    {"записей: %d", "entries: %d"},
+	"st.imgSum":     {"КС образа: %s", "image checksum: %s"},
+	"st.startupSum": {"КС startup: %s", "startup checksum: %s"},
+	"st.demo":       {"демо-образ", "demo image"},
+	"st.imageN":     {"образ %d/%d", "image %d/%d"},
+	"st.readOnly":   {"только чтение", "read-only"},
+	"st.modified":   {"ИЗМЕНЁН", "MODIFIED"},
+	"sum.none":      {"нет", "none"},
+	"sum.ok":        {"верна", "valid"},
+	"sum.bad":       {"НЕВЕРНА", "INVALID"},
+	"sum.noData":    {"нет данных", "no data"},
+	"sum.detail":    {"хранится 0x%08X, вычислена 0x%08X — %s", "stored 0x%08X, computed 0x%08X — %s"},
+
+	"slack.computing": {"запас: считается…", "free: computing…"},
+	"slack.eof":       {"запас: до конца файла", "free: up to end of file"},
+	"slack.short":     {"НЕ ХВАТАЕТ: %s", "SHORT BY: %s"},
+	"slack.free":      {"запас: %s", "free: %s"},
+
+	"msg.wait":        {"Подождите: операция ещё выполняется", "Please wait: an operation is still running"},
+	"msg.openFirst":   {"Сначала откройте образ.", "Open an image first."},
+	"msg.selectFile":  {"Выберите файл в списке.", "Select a file in the list."},
+	"msg.selectEntry": {"Выберите запись в списке.", "Select an entry in the list."},
+	"msg.opening":     {"Открытие %s…", "Opening %s…"},
+	"msg.saving":      {"Сохранение %s…", "Saving %s…"},
+	"msg.extracting":  {"Извлечение в %s…", "Extracting to %s…"},
+	"msg.switching":   {"Переключение на образ %d…", "Switching to image %d…"},
+	"msg.opened":      {"Открыт: %s", "Opened: %s"},
+	"msg.saved":       {"Сохранено: %s", "Saved: %s"},
+	"msg.backup":      {" (копия: %s)", " (backup: %s)"},
+	"msg.extracted":   {"Извлечён %s (%s)", "Extracted %s (%s)"},
+	"msg.extractedN":  {"Извлечено %d файлов в %s", "Extracted %d files to %s"},
+	"msg.deleted":     {"Удалено записей: %d (%s)", "Entries deleted: %d (%s)"},
+	"msg.imageOpened": {"Открыт образ %d из %d", "Opened image %d of %d"},
+	"msg.synthetic":   {"%s — каталог без собственной записи в образе", "%s — folder without its own entry in the image"},
+
+	"err.open":          {"Не удалось открыть «%s».", "Cannot open “%s”."},
+	"err.readOnly":      {"Образ открыт только для чтения.\n%s", "The image is open read-only.\n%s"},
+	"err.save":          {"Не удалось сохранить «%s».", "Cannot save “%s”."},
+	"err.saveRefused":   {"Сохранение отменено, файл не записан.", "Saving cancelled, the file was not written."},
+	"err.readBack":      {"файл записан, но не читается обратно: %w", "file written but cannot be read back: %w"},
+	"err.read":          {"Не удалось прочитать файл.", "Cannot read the file."},
+	"err.write":         {"Не удалось записать файл.", "Cannot write the file."},
+	"err.extract":       {"Извлечение не удалось.", "Extraction failed."},
+	"err.delete":        {"Не удалось удалить «%s».", "Cannot delete “%s”."},
+	"err.replace":       {"Не удалось заменить «%s».", "Cannot replace “%s”."},
+	"err.tooLarge":      {"новое содержимое не помещается в образ: %w", "new contents do not fit into the image: %w"},
+	"err.switchNoSpace": {"Переключение отменено: правки текущего образа не помещаются.", "Switch cancelled: edits of the current image do not fit."},
+	"err.switch":        {"Не удалось открыть образ %d.", "Cannot open image %d."},
+	"err.noView":        {"редактор не вернул образ", "the editor returned no image"},
+	"err.editorPanic":   {"сбой редактора: %v", "editor failure: %v"},
+	"err.rescan":        {"образ %d не найден после пересканирования", "image %d not found after rescanning"},
+	"err.ro":            {"образ открыт только для чтения: %w", "the image is open read-only: %w"},
+	"err.outside":       {"%s: содержимое за пределами образа", "%s: contents lie outside the image"},
+	"err.noOwn":         {"%s: у каталога нет собственной записи", "%s: the folder has no entry of its own"},
+	"err.unsafe":        {"небезопасный путь", "unsafe path"},
+	"err.abs":           {"%w: абсолютный путь %q", "%w: absolute path %q"},
+	"err.drive":         {"%w: буква диска в %q", "%w: drive letter in %q"},
+	"err.dotdot":        {"%w: «..» в %q", "%w: “..” in %q"},
+
+	"ask.save":       {"Сохранить изменения в «%s»?\nНесохранённые изменения будут потеряны.", "Save changes to “%s”?\nUnsaved changes will be lost."},
+	"dlg.openTitle":  {"Открыть образ QNX IFS", "Open QNX IFS image"},
+	"dlg.saveAs":     {"Сохранить образ как", "Save image as"},
+	"dlg.extract":    {"Извлечь файл", "Extract file"},
+	"dlg.extractDir": {"Папка для извлечения", "Folder to extract to"},
+	"dlg.replace":    {"Заменить «%s» файлом", "Replace “%s” with a file"},
+	"dlg.close":      {"Закрыть", "Close"},
+	"filter.ifs":     {"Образы IFS", "IFS images"},
+	"filter.all":     {"Все файлы", "All files"},
+
+	"extract.done":     {"Извлечение завершено", "Extraction finished"},
+	"extract.doneErr":  {"Извлечение завершено с ошибками", "Extraction finished with errors"},
+	"extract.summary":  {"Извлечено файлов: %d (%s), каталогов: %d.\nПропущено ссылок и устройств: %d.", "Files extracted: %d (%s), folders: %d.\nSymlinks and devices skipped: %d."},
+	"extract.rejected": {"\nОтклонено небезопасных путей: %d (%s).", "\nUnsafe paths rejected: %d (%s)."},
+	"extract.failed":   {"\nОшибок записи: %d; первая: %v", "\nWrite errors: %d; first: %v"},
+
+	"del.title":     {"Удаление", "Delete"},
+	"del.file":      {"Удалить «%s»?\nЗапись исчезнет из образа после сохранения.", "Delete “%s”?\nThe entry disappears from the image when saved."},
+	"del.emptyDir":  {"Удалить пустой каталог «%s»?", "Delete the empty folder “%s”?"},
+	"del.treeTitle": {"Рекурсивное удаление", "Recursive delete"},
+	"del.tree":      {"Каталог «%s» содержит записей: %d.\nУдалить его рекурсивно вместе со всем содержимым?", "Folder “%s” holds %d entries.\nDelete it recursively with everything inside?"},
+
+	"rep.inPlace":   {"«%s» заменён на месте: %s → %s байт по смещению %s", "“%s” replaced in place: %s → %s bytes at offset %s"},
+	"rep.moved":     {"«%s» перемещён в конец: %s → %s, %s → %s байт", "“%s” moved to the end: %s → %s, %s → %s bytes"},
+	"rep.bootTitle": {"Загрузочный файл изменён", "Boot file changed"},
+	"rep.boot": {"«%s» — загрузочный файл (boot inode).\nТакие файлы исполняются прямо из образа по своему адресу. Изменённый или перемещённый двоичный файл может сделать образ незагружаемым.\n%s",
+		"“%s” is a boot file (boot inode).\nSuch files run straight from the image at their address. A changed or moved binary may make the image unbootable.\n%s"},
+	"drop.title": {"Замена файла", "Replace file"},
+	"drop.ask":   {"Заменить содержимое «%s» файлом «%s»?", "Replace the contents of “%s” with “%s”?"},
+
+	"nospace.title": {"Образ не помещается", "Image does not fit"},
+	"nospace.after": {"После этой правки образ %d длиннее места до следующих данных на %s байт.\nСохранить файл в таком виде нельзя. Отмените правку, открыв файл заново без сохранения, или замените файл содержимым меньшего размера.",
+		"After this edit image %d is %s bytes longer than the room before the following data.\nThe file cannot be saved like this. Undo the edit by reopening the file without saving, or replace the file with smaller contents."},
+	"nospace.body":   {"\nОбраз вырос и больше не помещается в заполнитель перед следующим образом файла; данные после образа не сдвигаются.", "\nThe image grew and no longer fits into the padding before the next image in the file; data after the image is never shifted."},
+	"nospace.short":  {"\nНе хватает %s байт.", "\nShort by %s bytes."},
+	"nospace.detail": {"\nПодробно: %s", "\nDetails: %s"},
+	"nospace.undo":   {"\nЧтобы отменить правки, откройте файл заново без сохранения, либо замените файл содержимым меньшего размера.", "\nTo undo the edits, reopen the file without saving, or replace the file with smaller contents."},
+
+	"image.label": {"Образ %d — %s, %s, %s", "Image %d — %s, %s, %s"},
+
+	"view.title":   {"Просмотр — %s", "View — %s"},
+	"view.text":    {"текст UTF-8", "UTF-8 text"},
+	"view.hex":     {"двоичный файл, hex-дамп", "binary file, hex dump"},
+	"view.header":  {"%s байт · %s · смещение %s · %s", "%s bytes · %s · offset %s · %s"},
+	"prev.empty":   {"Файл пуст.", "The file is empty."},
+	"prev.textCut": {"Показаны первые %s из %s байт.", "Showing the first %s of %s bytes."},
+	"prev.hexCut":  {"Показаны первые 64 КиБ из %s байт.", "Showing the first 64 KiB of %s bytes."},
+
+	"props.title":   {"Свойства образа — %s", "Image properties — %s"},
+	"eprops.title":  {"Свойства — %s", "Properties — %s"},
+	"sec.file":      {"Файл", "File"},
+	"sec.images":    {"Образы в файле (%d)", "Images in the file (%d)"},
+	"sec.size":      {"Размер активного образа", "Size of the active image"},
+	"sec.startup":   {"Заголовок startup", "Startup header"},
+	"sec.imagefs":   {"Заголовок imagefs", "Imagefs header"},
+	"sec.entry":     {"Запись", "Entry"},
+	"sec.content":   {"Содержимое", "Contents"},
+	"p.path":        {"Путь", "Path"},
+	"p.builtinDemo": {"встроенный демо-образ", "built-in demo image"},
+	"p.fileSize":    {"Размер файла", "File size"},
+	"p.entries":     {"Записей", "Entries"},
+	"p.omitted":     {"Пропущено записей с inode 0", "Entries skipped with inode 0"},
+	"p.state":       {"Состояние", "State"},
+	"p.dirty":       {"изменён, не сохранён (суммы пересчитаются при сохранении)", "modified, not saved (checksums are recomputed on save)"},
+	"p.imageN":      {"Образ %d", "Image %d"},
+	"p.current":     {" — открыт", " — open"},
+	"p.imageLine":   {"%s…%s, %s, хранится %s байт, заполнитель после: %s байт", "%s…%s, %s, stored %s bytes, padding after: %s bytes"},
+	"p.storedOrig":  {"Хранимый размер исходно", "Stored size originally"},
+	"p.storedNow":   {"Хранимый размер сейчас", "Stored size now"},
+	"p.storedDelta": {"%s байт (%+d)", "%s bytes (%+d)"},
+	"p.error":       {"ошибка: %s", "error: %s"},
+	"p.slack":       {"Запас для роста", "Room to grow"},
+	"p.slackEOF":    {"не ограничен: образ в конце файла", "unlimited: the image ends the file"},
+	"p.slackShort":  {"НЕ ХВАТАЕТ %s байт", "SHORT BY %s bytes"},
+	"p.reused":      {"Блоков сжатия переиспользовано", "Compressed chunks reused"},
+	"p.reusedN":     {"%d из %d", "%d of %d"},
+	"p.na":          {"не применимо", "not applicable"},
+	"p.present":     {"Наличие", "Present"},
+	"p.noStartup":   {"нет — голый imagefs", "no — bare imagefs"},
+	"p.offset":      {"Смещение в файле", "Offset in file"},
+	"p.machine":     {"Машина", "Machine"},
+	"p.endian":      {"Порядок байтов", "Byte order"},
+	"p.comp":        {"Сжатие", "Compression"},
+	"p.flags1":      {"Флаги flags1", "flags1"},
+	"p.hdrSize":     {"Размер заголовка", "Header size"},
+	"p.startupSum":  {"Контрольная сумма startup", "Startup checksum"},
+	"p.hdrOffset":   {"Смещение заголовка", "Header offset"},
+	"p.mount":       {"Точка монтирования", "Mount point"},
+	"p.flags":       {"Флаги", "Flags"},
+	"p.gzip":        {"Сжатие в gzip-обёртке", "Gzip-framed compression"},
+	"p.imageSum":    {"Контрольная сумма образа", "Image checksum"},
+	"p.type":        {"Тип", "Type"},
+	"p.size":        {"Размер", "Size"},
+	"p.dataOffset":  {"Смещение данных", "Data offset"},
+	"p.mode":        {"Права", "Mode"},
+	"p.owner":       {"Владелец (UID/GID)", "Owner (UID/GID)"},
+	"p.mtime":       {"Изменён", "Modified"},
+	"p.inode":       {"Inode", "Inode"},
+	"p.inodeLine":   {"%d (в записи 0x%08X, флаги 0x%X)", "%d (raw 0x%08X, flags 0x%X)"},
+	"p.detected":    {"Распознано", "Detected"},
+	"p.boot":        {"Загрузочный файл", "Boot file"},
+	"p.target":      {"Цель ссылки", "Link target"},
+	"p.device":      {"Устройство (major, minor)", "Device (major, minor)"},
+	"p.children":    {"Элементов", "Items"},
+	"p.ownEntry":    {"Собственная запись", "Own entry"},
+	"p.noOwnEntry":  {"нет: каталог выведен из путей файлов", "no: folder derived from file paths"},
+	"det.elf":       {"ELF %d-бит, %s, %s, %s", "ELF %d-bit, %s, %s, %s"},
+	"det.exec":      {"исполняемый", "executable"},
+	"det.dyn":       {"разделяемый объект", "shared object"},
+	"det.rel":       {"перемещаемый объект", "relocatable object"},
+	"det.core":      {"дамп памяти", "core dump"},
+	"det.otherType": {"тип %d", "type %d"},
+	"det.machine":   {"машина %d", "machine %d"},
+	"det.script":    {"сценарий: %s", "script: %s"},
+	"det.text":      {"текст", "text"},
+	"det.data":      {"двоичные данные", "binary data"},
+	"det.empty":     {"пусто", "empty"},
+
+	"fatal.title": {"IFS Manager — ошибка запуска", "IFS Manager — startup error"},
+	"fatal.usage": {"использование: ifsmanager [-lang ru|en] [-theme system|light|dark] [-log-level L] [-image N] [-shot каталог] [образ.ifs]",
+		"usage: ifsmanager [-lang ru|en] [-theme system|light|dark] [-log-level L] [-image N] [-shot dir] [image.ifs]"},
+	"flag.log":   {"уровень журнала: debug, info, warn, error", "log level: debug, info, warn, error"},
+	"flag.shot":  {"отрисовать кадры без окна в PNG и выйти", "render frames without a window into PNG files and exit"},
+	"flag.image": {"номер образа в файле с несколькими образами (с 1)", "image number in a file with several images (from 1)"},
+	"flag.theme": {"тема: system, light, dark", "theme: system, light, dark"},
+	"flag.lang":  {"язык: ru, en", "language: ru, en"},
+	"flag.bad":   {"неверные аргументы: %s", "bad arguments: %s"},
+}
