@@ -1,7 +1,6 @@
 package ifs
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -72,7 +71,7 @@ func (ed *Editor) AddSymlink(path, target string, a *NewAttrs) (AddInfo, error) 
 //
 // Directories implied by other paths count as existing.
 func (ed *Editor) MkdirAll(path string, a *NewAttrs) (int, error) {
-	snap := ed.snapshot()
+	g := ed.startGroup()
 	n, cur := 0, ""
 	for _, part := range strings.Split(strings.Trim(path, "/"), "/") {
 		if part == "" {
@@ -81,18 +80,19 @@ func (ed *Editor) MkdirAll(path string, a *NewAttrs) (int, error) {
 		cur = joinPath(cur, part)
 		isDir, exists := ed.stat(cur)
 		if exists && !isDir {
-			ed.restore(snap)
+			g.undo()
 			return 0, fmt.Errorf("%w: %s", ErrNotDir, cur)
 		}
 		if exists {
 			continue
 		}
 		if _, err := ed.Mkdir(cur, a); err != nil {
-			ed.restore(snap)
+			g.undo()
 			return 0, err
 		}
 		n++
 	}
+	g.end()
 	return n, nil
 }
 
@@ -139,6 +139,7 @@ func (ed *Editor) Move(path, newPath string) error {
 		first = e.DirentOffset
 	}
 	var chain [][]byte
+	var moved []movedEntry
 	err := ed.walkChain(func(pos int, raw []byte) error {
 		e := byOff[pos]
 		// Only the first of duplicate paths moves.
@@ -149,35 +150,29 @@ func (ed *Editor) Move(path, newPath string) error {
 		if e.ExtattrOffset != 0 {
 			return fmt.Errorf("%w: %s has extended attributes", ErrBadName, e.Path)
 		}
-		d, err := ed.reDirent(e, raw, dst+e.Path[len(src):])
+		np := dst + e.Path[len(src):]
+		d, err := ed.reDirent(e, raw, np)
 		if err != nil {
 			return err
 		}
+		moved = append(moved, movedEntry{ed.indexOf(e), np})
 		chain = append(chain, d)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	fs := bytes.Clone(ed.fs)
-	fs, _, _, err = ed.putTable(fs, chain)
+	plan, err := ed.planTable(chain)
 	if err != nil {
 		return err
 	}
-	return ed.finish(fs)
-}
-
-type editorSnap struct {
-	fs    []byte
-	view  *Image
-	enc   *encoded
-	dirty bool
-}
-
-func (ed *Editor) snapshot() editorSnap { return editorSnap{ed.fs, ed.view, ed.enc, ed.dirty} }
-
-func (ed *Editor) restore(s editorSnap) {
-	ed.fs, ed.view, ed.enc, ed.dirty = s.fs, s.view, s.enc, s.dirty
+	w := ed.begin(plan.size - len(ed.fs))
+	w.putTable(plan)
+	if err := ed.finish(w); err != nil {
+		return err
+	}
+	ed.noteMove(moved)
+	return nil
 }
 
 func joinPath(dir, name string) string {
@@ -307,13 +302,6 @@ func (ed *Editor) reDirent(e *Entry, raw []byte, path string) ([]byte, error) {
 	return ed.dirent(raw[attrSize:deviceDirentFixed], e.Ino, e.Mode, a, path, "", e.Kind)
 }
 
-// growFS returns fs resized to n, dropping the old checksum word.
-func growFS(fs []byte, n int) []byte {
-	out := make([]byte, n)
-	copy(out, fs[:len(fs)-4])
-	return out
-}
-
 // tableRoomEnd is the first file byte after the table, or -1.
 func (ed *Editor) tableRoomEnd() int {
 	h := ed.view.Header
@@ -327,57 +315,60 @@ func (ed *Editor) tableRoomEnd() int {
 	return end
 }
 
-// putTable writes chain as the dirent table of fs.
+// tablePlan is where a new dirent table goes.
+type tablePlan struct {
+	tbl                  []byte
+	dirOff, hdrDir, size int
+	clearFrom, clearTo   int
+	growth               int
+	relocated            bool
+}
+
+// planTable places chain as the dirent table.
 //
 // The table grows in place up to the first file data after it;
 // otherwise it moves to the image end with some spare room.
-// File data never moves. Returns fs, hdr_dir_size growth and
-// whether the table moved.
-func (ed *Editor) putTable(fs []byte, chain [][]byte) ([]byte, int, bool, error) {
+// File data never moves.
+func (ed *Editor) planTable(chain [][]byte) (tablePlan, error) {
 	h := ed.view.Header
-	o := ed.endian.order()
-	var tbl []byte
+	var p tablePlan
 	for _, d := range chain {
-		tbl = append(tbl, d...)
+		p.tbl = append(p.tbl, d...)
 	}
-	need := len(tbl) + 4
+	need := len(p.tbl) + 4
 	oldEnd := ed.chainEndOf()
 	room := ed.tableRoomEnd()
-	imageSize := len(fs)
-	dirOff, hdrDir := h.DirOffset, h.HdrDirSize
-	relocated := false
+	p.size, p.dirOff, p.hdrDir = len(ed.fs), h.DirOffset, h.HdrDirSize
+	p.clearFrom = h.DirOffset
 	switch {
-	case room < 0 || dirOff+need <= room:
-		end := alignUp(dirOff+need, 4)
-		if end+4 > imageSize {
-			imageSize = end + 4
-			fs = growFS(fs, imageSize)
-		}
-		clear(fs[dirOff:max(oldEnd, dirOff+need)])
-		copy(fs[dirOff:], tbl)
-		hdrDir = max(hdrDir, end)
+	case room < 0 || p.dirOff+need <= room:
+		end := alignUp(p.dirOff+need, 4)
+		p.size = max(p.size, end+4)
+		p.clearTo = max(oldEnd, p.dirOff+need)
+		p.hdrDir = max(p.hdrDir, end)
+		p.growth = p.hdrDir - h.HdrDirSize
 	default:
-		clear(fs[dirOff:max(oldEnd, min(hdrDir, room))])
-		dirOff = alignUp(imageSize-4, 4)
-		hdrDir = dirOff + alignUp(need, 4) + min(RelocReserve, max(64, alignUp(len(tbl)/2, 4)))
-		imageSize = hdrDir + 4
-		fs = growFS(fs, imageSize)
-		copy(fs[dirOff:], tbl)
-		relocated = true
+		p.clearTo = max(oldEnd, min(p.hdrDir, room))
+		p.dirOff = alignUp(len(ed.fs)-4, 4)
+		p.hdrDir = p.dirOff + alignUp(need, 4) + min(RelocReserve, max(64, alignUp(len(p.tbl)/2, 4)))
+		p.size = p.hdrDir + 4
+		p.growth, p.relocated = p.hdrDir-p.dirOff, true
 	}
-	if imageSize > math.MaxUint32 {
-		return nil, 0, false, ErrTooLarge
+	if p.size > math.MaxUint32 {
+		return p, ErrTooLarge
 	}
-	o.PutUint32(fs[8:], uint32(imageSize))
-	putU32(fs[12:], hdrDir, o)
-	putU32(fs[16:], dirOff, o)
-	if relocated {
-		return fs, hdrDir - dirOff, true, nil
-	}
-	return fs, hdrDir - h.HdrDirSize, false, nil
+	return p, nil
 }
 
-func putU32(b []byte, v int, o interface{ PutUint32([]byte, uint32) }) { o.PutUint32(b, uint32(v)) }
+// putTable writes a planned table.
+func (w *work) putTable(p tablePlan) {
+	w.resize(p.size)
+	w.zero(p.clearFrom, p.clearTo-p.clearFrom)
+	w.put(p.dirOff, p.tbl)
+	w.putU32(8, uint32(w.size))
+	w.putU32(12, uint32(p.hdrDir))
+	w.putU32(16, uint32(p.dirOff))
+}
 
 func isELF(b []byte) bool { return len(b) >= 4 && string(b[:4]) == "\x7fELF" }
 
@@ -401,7 +392,7 @@ func (ed *Editor) elfPhase() int {
 	return best
 }
 
-// dataOffset places n bytes at or after base.
+// dataOffset places content at or after base.
 func (ed *Editor) dataOffset(base int, content []byte) int {
 	if !isELF(content) {
 		return alignUp(base, 4)
@@ -568,31 +559,35 @@ func (ed *Editor) add(path string, kind EntryKind, content []byte, target string
 	}
 	chain = append(chain, d)
 
-	fs, growth, relocated, err := ed.putTable(bytes.Clone(ed.fs), chain)
+	plan, err := ed.planTable(chain)
 	if err != nil {
 		return AddInfo{}, err
 	}
-	o := ed.endian.order()
-	dirOff := int(o.Uint32(fs[16:]))
-	info := AddInfo{Ino: ino, Size: len(content), DirentGrowth: growth, Relocated: relocated}
+	info := AddInfo{Ino: ino, Size: len(content), DirentGrowth: plan.growth, Relocated: plan.relocated}
+	size := plan.size
 	if kind == KindFile {
-		base := len(fs) - 4
-		info.Offset = base
+		info.Offset = size - 4
 		if len(content) > 0 {
-			info.Offset = ed.dataOffset(base, content)
-			size := alignUp(info.Offset+len(content), 4) + 4
+			info.Offset = ed.dataOffset(size-4, content)
+			size = alignUp(info.Offset+len(content), 4) + 4
 			if size > math.MaxUint32 {
 				return AddInfo{}, ErrTooLarge
 			}
-			fs = growFS(fs, size)
-			copy(fs[info.Offset:], content)
-			o.PutUint32(fs[8:], uint32(size))
 		}
-		o.PutUint32(fs[dirOff+at0+direntOffsetField:], uint32(info.Offset))
-		o.PutUint32(fs[dirOff+at0+direntSizeField:], uint32(len(content)))
 	}
-	if err := ed.finish(fs); err != nil {
+	w := ed.begin(size - len(ed.fs))
+	w.putTable(plan)
+	if kind == KindFile {
+		w.resize(size)
+		w.put(info.Offset, content)
+		w.putU32(8, uint32(size))
+		w.putU32(plan.dirOff+at0+direntOffsetField, uint32(info.Offset))
+		w.putU32(plan.dirOff+at0+direntSizeField, uint32(len(content)))
+	}
+	if err := ed.finish(w); err != nil {
 		return AddInfo{}, err
 	}
+	ed.noteAdd(expected{path: p, kind: kind, ino: ino, mode: typeBits[kind] | at.Mode, uid: at.UID, gid: at.GID,
+		mtime: at.Mtime, target: target, offset: info.Offset, size: len(content)}, content)
 	return info, nil
 }

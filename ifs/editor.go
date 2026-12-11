@@ -38,9 +38,9 @@ type ReplaceInfo struct {
 
 // Editor edits an IFS image in memory without moving untouched data.
 //
-// Edits never move data of other entries, the dirent area or
-// DirOffset. Bytes re-emits the container with the original
-// compression and patched startup header fields.
+// Edits never move data of other entries; the dirent table moves
+// only when it cannot grow in place. Bytes re-emits the container
+// with the original compression and patched startup header fields.
 type Editor struct {
 	orig []byte // original container, immutable
 
@@ -62,6 +62,12 @@ type Editor struct {
 	pre, fs, post []byte // region = pre + image(ImageSize) + post
 	endian        Endian
 	limits        Limits
+
+	buf   []byte // view buffer: prefix + fs + post
+	hdr   int    // offset of fs in buf
+	sum   uint32 // word sum of fs[:len(fs)-4]
+	batch *batchState
+	group *[]groupRec // MkdirAll undo inside a batch
 
 	view      *Image
 	dirty     bool
@@ -150,9 +156,17 @@ func NewEditor(img *Image) (*Editor, error) {
 	}
 	ed.origRegionLength = len(region)
 	ed.pre = bytes.Clone(region[:regionHdr])
-	ed.fs = bytes.Clone(region[regionHdr : regionHdr+size])
 	ed.post = bytes.Clone(region[regionHdr+size:])
-	if err := ed.commit(ed.fs); err != nil {
+	var buf []byte
+	if ed.boot && ed.comp == CompressNone {
+		buf = append(buf, ed.orig[:ed.startupEnd]...)
+	}
+	buf = append(buf, ed.pre...)
+	ed.hdr = len(buf)
+	buf = append(buf, region[regionHdr:regionHdr+size]...)
+	buf = append(buf, ed.post...)
+	fs := buf[ed.hdr : ed.hdr+size]
+	if err := ed.install(buf, size, -ChecksumRegion(fs[:max(size-4, 0)], ed.endian)); err != nil {
 		return nil, err
 	}
 	return ed, nil
@@ -169,16 +183,9 @@ func fullRegion(stored []byte, img *Image) []byte {
 	return dec
 }
 
-// commit installs fs as the image bytes and refreshes the view.
-func (ed *Editor) commit(fs []byte) error {
-	var buf []byte
-	if ed.boot && ed.comp == CompressNone {
-		buf = append(buf, ed.orig[:ed.startupEnd]...)
-	}
-	buf = append(buf, ed.pre...)
-	hdr := len(buf)
-	buf = append(buf, fs...)
-	buf = append(buf, ed.post...)
+// install makes buf the current region and refreshes the view.
+func (ed *Editor) install(buf []byte, size int, sum uint32) error {
+	hdr := ed.hdr
 	parts, err := filesystemParts(buf, hdr, ed.limits)
 	if err != nil {
 		return err
@@ -199,11 +206,21 @@ func (ed *Editor) commit(fs []byte) error {
 		v.GzipFramed = ed.gz
 		v.source = ed.orig
 	}
-	ed.fs, ed.view, ed.enc = fs, v, nil
+	ed.buf, ed.fs, ed.sum, ed.view, ed.enc = buf, buf[hdr:hdr+size], sum, v, nil
 	return nil
 }
 
+// reinstall installs restored bytes; they parsed before.
+func (ed *Editor) reinstall(buf []byte, size int, sum uint32) {
+	if err := ed.install(buf, size, sum); err != nil {
+		panic("qnxifs: restored image does not parse: " + err.Error())
+	}
+}
+
 // Image returns the current parsed view; treat it as read-only.
+//
+// Outside a batch a view stays valid after later edits; inside a
+// batch only until the next operation.
 //
 // For bootable images Startup and RawBytes describe the original
 // container; Bytes applies the size updates.
@@ -314,7 +331,7 @@ func (ed *Editor) shared(e *Entry, skip map[int]bool) bool {
 func (ed *Editor) remove(set map[int]bool) error {
 	h := ed.view.Header
 	o := ed.endian.order()
-	fs := bytes.Clone(ed.fs)
+	fs := ed.fs
 	var chain []byte
 	pos := h.DirOffset
 	for {
@@ -331,27 +348,38 @@ func (ed *Editor) remove(set map[int]bool) error {
 		pos += size
 	}
 	end := pos + 2
-	n := copy(fs[h.DirOffset:], chain)
-	clear(fs[h.DirOffset+n : end])
-
+	var clears [][2]int
 	for i := range ed.view.Entries {
 		e := &ed.view.Entries[i]
 		if e.Kind != KindFile || !set[e.DirentOffset] || e.Size == 0 {
 			continue
 		}
 		if !touchesMeta(h, e.Offset, e.Size) && !ed.shared(e, set) {
-			clear(fs[e.Offset : e.Offset+e.Size])
+			clears = append(clears, [2]int{e.Offset, e.Size})
 		}
 	}
-	return ed.finish(fs)
+	drop := ed.indexes(set)
+	w := ed.begin(0)
+	w.put(h.DirOffset, chain)
+	w.zero(h.DirOffset+len(chain), end-h.DirOffset-len(chain))
+	for _, c := range clears {
+		w.zero(c[0], c[1])
+	}
+	if err := ed.finish(w); err != nil {
+		return err
+	}
+	ed.noteRemove(drop)
+	return nil
 }
 
-// finish recomputes the image checksum and commits fs.
-func (ed *Editor) finish(fs []byte) error {
-	end := len(fs) - 4
-	ed.endian.order().PutUint32(fs[end:], ChecksumRegion(fs[:end], ed.endian))
-	if err := ed.commit(fs); err != nil {
-		return err
+// finish writes the image checksum and installs w.
+func (ed *Editor) finish(w *work) error {
+	w.putU32(w.size-4, -w.sum)
+	if err := ed.install(w.buf, w.size, w.sum); err != nil {
+		return w.fail(err)
+	}
+	if ed.group != nil {
+		*ed.group = append(*ed.group, groupRec{w.undo, w.size0, w.sum0})
 	}
 	ed.dirty = true
 	return nil
@@ -409,55 +437,54 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 	capacity := max(next-e.Offset, 0)
 
 	imageSize := h.ImageSize
-	var fs []byte
+	off := e.Offset
 	switch {
 	case n == 0:
 		info.InPlace = true
-		fs = bytes.Clone(ed.fs)
-		if movable {
-			clear(fs[e.Offset : e.Offset+e.Size])
-		}
 	case movable && (n <= capacity || last):
 		info.InPlace = true
-		end := e.Offset + n
-		if end+4 > imageSize {
+		if end := e.Offset + n; end+4 > imageSize {
 			imageSize = alignUp(end, 4) + 4
 		}
-		if imageSize > math.MaxUint32 {
-			return ReplaceInfo{}, ErrTooLarge
-		}
-		fs = make([]byte, imageSize)
-		copy(fs, ed.fs[:h.ImageSize-4])
-		copy(fs[e.Offset:], content)
-		clear(fs[end:max(end, e.Offset+e.Size)])
 	default:
 		align := 4
 		if e.Offset%4096 == 0 && e.Size > 0 {
 			align = 4096
 		}
-		off := alignUp(h.ImageSize-4, align)
+		off = alignUp(h.ImageSize-4, align)
 		if isELF(content) && align != 4096 {
 			off = ed.dataOffset(h.ImageSize-4, content)
 		}
 		imageSize = alignUp(off+n, 4) + 4
-		if n > math.MaxUint32 || imageSize > math.MaxUint32 {
-			return ReplaceInfo{}, ErrTooLarge
-		}
-		fs = make([]byte, imageSize)
-		copy(fs, ed.fs[:h.ImageSize-4])
-		copy(fs[off:], content)
-		if movable {
-			clear(fs[e.Offset : e.Offset+e.Size])
-		}
 		info.NewOffset = off
 	}
-	o := ed.endian.order()
-	o.PutUint32(fs[e.DirentOffset+direntOffsetField:], uint32(info.NewOffset))
-	o.PutUint32(fs[e.DirentOffset+direntSizeField:], uint32(n))
-	o.PutUint32(fs[8:], uint32(imageSize))
-	if err := ed.finish(fs); err != nil {
+	if n > math.MaxUint32 || imageSize > math.MaxUint32 {
+		return ReplaceInfo{}, ErrTooLarge
+	}
+	idx := ed.indexOf(e)
+	w := ed.begin(imageSize - h.ImageSize)
+	w.resize(imageSize)
+	switch {
+	case info.InPlace && n > 0:
+		w.put(off, content)
+		if movable {
+			w.zero(off+n, e.Offset+e.Size-off-n)
+		}
+	case !info.InPlace:
+		w.put(off, content)
+		if movable {
+			w.zero(e.Offset, e.Size)
+		}
+	case movable:
+		w.zero(e.Offset, e.Size)
+	}
+	w.putU32(e.DirentOffset+direntOffsetField, uint32(info.NewOffset))
+	w.putU32(e.DirentOffset+direntSizeField, uint32(n))
+	w.putU32(8, uint32(imageSize))
+	if err := ed.finish(w); err != nil {
 		return ReplaceInfo{}, err
 	}
+	ed.noteReplace(idx, content, info.NewOffset)
 	return info, nil
 }
 

@@ -621,22 +621,29 @@ func cmdRm(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	for _, p := range fs.Args()[1:] {
-		if recursive {
-			n, err := ed.DeleteTree(p)
-			if err != nil {
-				return pathHint(err, p)
-			}
-			fmt.Fprintf(stdout, "removed %s (%d entries)\n", p, n)
-		} else {
-			if err := ed.Delete(p); err != nil {
-				if errors.Is(err, qnxifs.ErrDirNotEmpty) {
-					return fmt.Errorf("%w (use -r)", err)
+	// One atomic batch: verified once at the end.
+	err = ed.Batch(func() error {
+		for _, p := range fs.Args()[1:] {
+			if recursive {
+				n, err := ed.DeleteTree(p)
+				if err != nil {
+					return pathHint(err, p)
 				}
-				return pathHint(err, p)
+				fmt.Fprintf(stdout, "removed %s (%d entries)\n", p, n)
+			} else {
+				if err := ed.Delete(p); err != nil {
+					if errors.Is(err, qnxifs.ErrDirNotEmpty) {
+						return fmt.Errorf("%w (use -r)", err)
+					}
+					return pathHint(err, p)
+				}
+				fmt.Fprintf(stdout, "removed %s\n", p)
 			}
-			fmt.Fprintf(stdout, "removed %s\n", p)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	return ed.finish(image, &o, stdout)
 }

@@ -97,6 +97,8 @@ os.WriteFile("boot-new.ifs", out, 0o644)
 
 Other editor methods: `ed.ReadFile(path)`, `ed.Lookup(path)`, `ed.Dirty()`, `ed.StoredSize()` (new `stored_size`), `ed.ReusedChunks()` (how many original LZO/UCL blocks were carried over without recompression), `ed.Slack()` (bytes of padding available for growth before the following data; `bounded == false` if the image ends at the end of the file or is a bare `imagefs`; a negative value means `Bytes()` will return `ErrNoSpace`).
 
+`ed.Batch(fn)` runs many edits as one, like the EFS editor: inside `fn` the methods work as usual and see each other's results, but they write one private copy of the filesystem in place instead of copying it per operation. At the end the image is parsed again and checked once: header references and checksum, every entry the batch did not touch equal to its state before (path after renames, attributes, offset, size, content), every touched entry equal to what its last operation set; a bounded image must still fit (`ErrNoSpace`). If `fn` returns an error or a check fails, bytes, view, `Dirty()` and the mark return to their state before the batch; a failed operation inside `fn` alone undoes nothing. A nested `Batch` just runs its `fn`. Views obtained inside `fn` are valid only until the next operation (outside a batch a view stays valid after later edits). On a 104 MB filesystem one edit takes about 15 ms (one copy); 500 files and 50 directories in a batch take about 0.15 s. `qnxfs add -r` and `rm` with several paths use a batch.
+
 The codecs can be used directly:
 
 ```go
