@@ -12,15 +12,33 @@ import (
 type opInfo struct {
 	Compacted bool // EFS: image compacted first
 	Relocated bool // IFS: dirent table moved to the end
+	ELF       qnxifs.ELFReport
+}
+
+// fileOpts — как записать файл.
+type fileOpts struct {
+	Compress bool           // EFS: UCL if smaller
+	ELF      qnxifs.ELFMode // IFS: ELF processing
+}
+
+// isELF — содержимое начинается с сигнатуры ELF.
+func isELF(b []byte) bool { return len(b) >= 4 && string(b[:4]) == "\x7fELF" }
+
+// elfModeFor: не-ELF всегда как есть.
+func elfModeFor(data []byte, m qnxifs.ELFMode) qnxifs.ELFMode {
+	if !isELF(data) {
+		return qnxifs.ELFRaw
+	}
+	return m
 }
 
 // entryOps — правка записей; одна реализация на формат.
 type entryOps interface {
 	stat(p string) (efs.Kind, bool)
-	addFile(p string, data []byte, mtime uint32, compress bool) (opInfo, error)
+	addFile(p string, data []byte, mtime uint32, o fileOpts) (opInfo, error)
 	mkdir(p string, mtime uint32) (opInfo, error)
 	symlink(p, target string, mtime uint32) (opInfo, error)
-	replace(p string, data []byte) (opInfo, error)
+	replace(p string, data []byte, o fileOpts) (opInfo, error)
 	move(p, newPath string) (opInfo, error)
 	atomic(fn func() error) error // all or nothing
 	done()                        // refresh the model after a change
@@ -92,8 +110,8 @@ func (o efsOps) stat(p string) (efs.Kind, bool) {
 	return e.Kind, true
 }
 
-func (o efsOps) addFile(p string, data []byte, mtime uint32, compress bool) (opInfo, error) {
-	info, err := o.d.eed.AddFile(p, data, &efs.NewAttrs{Mtime: mtime, Ctime: mtime, Compress: compress})
+func (o efsOps) addFile(p string, data []byte, mtime uint32, fo fileOpts) (opInfo, error) {
+	info, err := o.d.eed.AddFile(p, data, &efs.NewAttrs{Mtime: mtime, Ctime: mtime, Compress: fo.Compress})
 	return opInfo{Compacted: info.Compacted}, err
 }
 
@@ -107,7 +125,7 @@ func (o efsOps) symlink(p, target string, mtime uint32) (opInfo, error) {
 	return opInfo{Compacted: info.Compacted}, err
 }
 
-func (o efsOps) replace(p string, data []byte) (opInfo, error) {
+func (o efsOps) replace(p string, data []byte, _ fileOpts) (opInfo, error) {
 	info, err := o.d.eed.Replace(p, data)
 	return opInfo{Compacted: info.Compacted}, err
 }
@@ -168,9 +186,9 @@ func (o ifsOps) stat(p string) (efs.Kind, bool) {
 	return 0, false
 }
 
-func (o ifsOps) addFile(p string, data []byte, mtime uint32, _ bool) (opInfo, error) {
-	info, err := o.d.ed.AddFile(p, data, &qnxifs.NewAttrs{Mtime: mtime})
-	return opInfo{Relocated: info.Relocated}, err
+func (o ifsOps) addFile(p string, data []byte, mtime uint32, fo fileOpts) (opInfo, error) {
+	info, err := o.d.ed.AddFile(p, data, &qnxifs.NewAttrs{Mtime: mtime, ELF: elfModeFor(data, fo.ELF)})
+	return opInfo{Relocated: info.Relocated, ELF: info.ELF}, err
 }
 
 func (o ifsOps) mkdir(p string, mtime uint32) (opInfo, error) {
@@ -183,9 +201,9 @@ func (o ifsOps) symlink(p, target string, mtime uint32) (opInfo, error) {
 	return opInfo{Relocated: info.Relocated}, err
 }
 
-func (o ifsOps) replace(p string, data []byte) (opInfo, error) {
-	_, err := o.d.ed.Replace(p, data)
-	return opInfo{}, err
+func (o ifsOps) replace(p string, data []byte, fo fileOpts) (opInfo, error) {
+	info, err := o.d.ed.ReplaceWith(p, data, qnxifs.ReplaceOptions{ELF: elfModeFor(data, fo.ELF)})
+	return opInfo{ELF: info.ELF}, err
 }
 
 func (o ifsOps) move(p, newPath string) (opInfo, error) {

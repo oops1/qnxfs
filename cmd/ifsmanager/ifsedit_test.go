@@ -270,7 +270,7 @@ func TestIFSAppEdits(t *testing.T) {
 	if want := Tf("msg.moved", "/proc", "/sys"); a.msgLbl.Text() != want {
 		t.Errorf("сообщение %q", a.msgLbl.Text())
 	}
-	// добавление с диска, ELF — с разовой заметкой
+	// добавление с диска, ELF — с выбором режима
 	local := filepath.Join(t.TempDir(), "pkg")
 	os.MkdirAll(filepath.Join(local, "sub"), 0o755)
 	os.WriteFile(filepath.Join(local, "tool"), demoBinary(3000, 8), 0o755)
@@ -281,8 +281,8 @@ func TestIFSAppEdits(t *testing.T) {
 	}
 	a.ifsMoveWarned = true
 	a.confirmAdd(a.doc.Tree.Find("etc"), items, AddOptions{}, 0)
-	if a.ifsElfWarned {
-		t.Fatal("заметка без ответа")
+	if a.elfPick == nil {
+		t.Fatal("нет выбора режима ELF")
 	}
 	eng.CloseModal(nil)
 	a.addItems(a.doc.Tree.Find("etc"), items, AddOptions{}, 0)
@@ -318,7 +318,7 @@ func TestBatchPanicRollback(t *testing.T) {
 			}
 			snap, _ := d.Bytes()
 			err = ops.atomic(func() error {
-				if _, err := ops.addFile("etc/p", []byte("1"), 0, false); err != nil {
+				if _, err := ops.addFile("etc/p", []byte("1"), 0, fileOpts{}); err != nil {
 					t.Fatal(err)
 				}
 				panic("boom")

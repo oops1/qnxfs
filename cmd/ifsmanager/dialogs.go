@@ -400,13 +400,17 @@ func (a *App) entryProperties(n *Node) {
 	}
 	if e.Kind == qnxifs.KindFile {
 		sec(T("sec.content"))
-		if data, err := a.doc.ReadFile(n); err == nil {
+		data, err := a.doc.ReadFile(n)
+		if err == nil {
 			add(T("p.detected"), DescribeContent(data))
 		} else {
 			add(T("p.detected"), Tf("p.error", err.Error()))
 		}
 		if x == nil {
 			add(T("p.boot"), yesNo(a.doc.IsBootFile(e)))
+			if err == nil {
+				a.elfRows(e, data, sec, add)
+			}
 		}
 	}
 	a.showProps(Tf("eprops.title", n.Name), rows)

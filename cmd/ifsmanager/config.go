@@ -20,6 +20,8 @@ type Config struct {
 	LastReplaceDir string   `json:"lastReplaceDir,omitempty"`
 	LastAddDir     string   `json:"lastAddDir,omitempty"`
 	Recent         []string `json:"recent,omitempty"`
+
+	ELFMode string `json:"elfMode,omitempty"` // raw, process, auto
 }
 
 // ConfigDir — каталог настроек приложения.

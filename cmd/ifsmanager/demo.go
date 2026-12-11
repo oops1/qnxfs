@@ -133,6 +133,69 @@ func demoBinary(n int, seed uint32) []byte {
 	return b
 }
 
+// demoELF — программа ELF32 LE: два сегмента, два раздела.
+func demoELF(machine, typ uint16, seed byte) []byte {
+	const hdr, ph, sh = 52, 32, 40
+	phEnd := hdr + 2*ph
+	textEnd := phEnd + 400
+	dataEnd := textEnd + 120
+	b := make([]byte, dataEnd)
+	for i := phEnd; i < dataEnd; i++ {
+		b[i] = byte(i*7) + seed
+	}
+	copy(b, "\x7fELF\x01\x01\x01")
+	vbase := uint32(0x08048000)
+	if typ == 3 {
+		vbase = 0
+	}
+	le.PutUint16(b[16:], typ)
+	le.PutUint16(b[18:], machine)
+	le.PutUint32(b[20:], 1)
+	le.PutUint32(b[24:], vbase+uint32(phEnd))
+	le.PutUint32(b[28:], hdr)
+	le.PutUint16(b[40:], hdr)
+	le.PutUint16(b[42:], ph)
+	le.PutUint16(b[44:], 2)
+	put := func(at int, v ...uint32) {
+		for k, x := range v {
+			le.PutUint32(b[at+k*4:], x)
+		}
+	}
+	put(hdr, 1, 0, vbase, vbase, uint32(textEnd), uint32(textEnd), 5, 0x1000)
+	dva := vbase + 0x1000 + uint32(textEnd)
+	put(hdr+ph, 1, uint32(textEnd), dva, dva, 120, 200, 6, 0x1000)
+	secs := []struct {
+		name string
+		body []byte
+	}{{".comment", []byte("demo builder\x00")}, {"QNX_info", []byte("DESCRIPTION=demo\x00")}}
+	strtab := []byte{0}
+	var names, offs []int
+	for _, s := range secs {
+		names = append(names, len(strtab))
+		strtab = append(append(strtab, s.name...), 0)
+		offs = append(offs, len(b))
+		b = append(b, s.body...)
+	}
+	shName := len(strtab)
+	strtab = append(strtab, ".shstrtab\x00"...)
+	strOff := len(b)
+	b = append(b, strtab...)
+	for len(b)%4 != 0 {
+		b = append(b, 0)
+	}
+	shoff, n := len(b), len(secs)+2
+	b = append(b, make([]byte, n*sh)...)
+	for i, s := range secs {
+		put(shoff+(i+1)*sh, uint32(names[i]), 1, 0, 0, uint32(offs[i]), uint32(len(s.body)), 0, 0, 1, 0)
+	}
+	put(shoff+(n-1)*sh, uint32(shName), 3, 0, 0, uint32(strOff), uint32(len(strtab)), 0, 0, 1, 0)
+	le.PutUint32(b[32:], uint32(shoff))
+	le.PutUint16(b[46:], sh)
+	le.PutUint16(b[48:], uint16(n))
+	le.PutUint16(b[50:], uint16(n-1))
+	return b
+}
+
 // DemoEntries — содержимое встроенного демо-образа.
 func DemoEntries() []DemoEntry {
 	script := "[virtual=x86_64,multiboot] .bootstrap = {\n" +

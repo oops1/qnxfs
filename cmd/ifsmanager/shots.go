@@ -290,6 +290,7 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 			name string
 			do   func() error
 		}
+		var prevDoc *Document
 		edits := []step{
 			{"8f-ifs-added.png", func() error {
 				closeModal()
@@ -322,6 +323,51 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 				}
 				return nil
 			}},
+			{"8m-ifs-elf-ask.png", func() error {
+				closeModal()
+				// page alignment needs room: one image
+				d, err := OpenDocument("", "demo.ifs", DemoImage(), 0)
+				if err != nil {
+					return err
+				}
+				prevDoc = a.doc
+				a.setDoc(d, "", "")
+				a.confirmAdd(a.doc.Tree, shotELFItems(), AddOptions{}, 0)
+				if p := a.elfPick; p != nil {
+					p.dd.SetSelected(2)
+					p.dd.OnChange(2, "")
+				}
+				return nil
+			}},
+			{"8n-ifs-elf-done.png", func() error {
+				closeModal()
+				a.elfPick = nil
+				a.addItems(a.doc.Tree, shotELFItems(), AddOptions{ELF: qnxifs.ELFAuto}, 0)
+				return nil
+			}},
+			{"8o-ifs-elf-details.png", func() error {
+				closeModal()
+				a.showELFDetails(a.elfLast)
+				return nil
+			}},
+			{"8p-ifs-elf-props.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("opt/libdemo.so.1"); n != nil {
+					a.entryProperties(n)
+				}
+				return nil
+			}},
+		}
+		if len(steps) > 8 {
+			next := steps[8].do
+			steps[8].do = func() error {
+				if prevDoc != nil {
+					closeModal()
+					a.setDoc(prevDoc, "", "")
+					prevDoc = nil
+				}
+				return next()
+			}
 		}
 		steps = append(steps[:8], append(edits, steps[8:]...)...)
 	}
@@ -435,6 +481,16 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 }
 
 // shotDir — proc/boot, иначе каталог с наибольшим числом файлов.
+// shotELFItems — программа, библиотека и чужая программа.
+func shotELFItems() []AddItem {
+	return []AddItem{
+		{Rel: "opt", Kind: efs.KindDir},
+		{Rel: "opt/demo-tool", Kind: efs.KindFile, Data: demoELF(3, 2, 1)},
+		{Rel: "opt/libdemo.so.1", Kind: efs.KindFile, Data: demoELF(3, 3, 2)},
+		{Rel: "opt/arm-tool", Kind: efs.KindFile, Data: demoELF(40, 2, 3)},
+	}
+}
+
 func shotDir(a *App) *Node {
 	if n := a.doc.Tree.Find("proc/boot"); n != nil && n.IsDir() {
 		return n
