@@ -17,9 +17,10 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     env:
       VERSION: ${{ inputs.version || format('dev-{0}', github.sha) }}
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -27,32 +28,42 @@ jobs:
           go-version: stable
           cache-dependency-path: cmd/ifsmanager/go.sum
       - name: Short version
-        shell: bash
         run: |
           case "$VERSION" in dev-*) echo "VERSION=${VERSION:0:11}" >> "$GITHUB_ENV";; esac
-          mkdir dist
-      - name: Build qnxfs CLI
-        shell: bash
-        run: |
-          for t in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            os=${t%/*}; arch=${t#*/}; ext=""
-            [ "$os" = windows ] && ext=".exe"
-            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-              -o "dist/qnxfs-${VERSION}-${os}-${arch}${ext}" ./cmd/qnxfs
-          done
-      - name: Build IFS Manager (Windows)
+      - name: Build Windows
         shell: pwsh
-        working-directory: cmd/ifsmanager
-        run: ./build.ps1 -Out "../../dist/ifsmanager-$env:VERSION-windows-amd64.exe"
-      - name: Build IFS Manager (Linux)
-        shell: bash
-        working-directory: cmd/ifsmanager
         run: |
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-            -o "../../dist/ifsmanager-${VERSION}-linux-amd64" .
-      - name: Checksums
-        shell: bash
-        run: cd dist && sha256sum * > SHA256SUMS
+          foreach ($arch in "amd64", "arm64") {
+            $dir = "$PWD/stage/qnxfs-$env:VERSION-windows-$arch"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $env:GOOS = "windows"; $env:GOARCH = $arch
+            go build -trimpath -ldflags "-s -w" -o "$dir/qnxfs.exe" ./cmd/qnxfs
+            if ($LASTEXITCODE -ne 0) { throw "qnxfs build failed" }
+            Remove-Item Env:GOOS, Env:GOARCH
+            ./cmd/ifsmanager/build.ps1 -Arch $arch -Out "$dir/ifsmanager.exe"
+          }
+      - name: Build Linux and macOS
+        run: |
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${t%/*}; arch=${t#*/}
+            dir="$PWD/stage/qnxfs-${VERSION}-${os}-${arch}"
+            mkdir -p "$dir"
+            GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$dir/qnxfs" ./cmd/qnxfs
+            (cd cmd/ifsmanager && GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$dir/ifsmanager" .)
+          done
+      - name: Package
+        run: |
+          mkdir dist
+          cd stage
+          for d in */; do
+            d=${d%/}
+            cp ../LICENSE ../README.md ../README.ru.md "$d/"
+            case "$d" in
+              *windows*) zip -q -r "../dist/$d.zip" "$d" ;;
+              *) chmod +x "$d/qnxfs" "$d/ifsmanager"; tar -czf "../dist/$d.tar.gz" "$d" ;;
+            esac
+          done
+          cd ../dist && sha256sum * > SHA256SUMS && ls -l
       - uses: actions/upload-artifact@v4
         with:
           name: qnxfs-${{ env.VERSION }}
