@@ -305,9 +305,7 @@ func (a *App) askButtons(title, msg string, check *widget.CheckBox, labels []str
 	}
 	dock.AddChild(buttons)
 	if check != nil {
-		check.SetDock(widget.DockBottom)
-		check.SetBounds(image.Rect(0, 0, w, 30))
-		dock.AddChild(newInset(check, 18, 0, 18, 0))
+		dock.AddChild(dockInset(check, widget.DockBottom, w, 30, 18, 0, 18, 0))
 	}
 	col := widget.NewStackPanel(widget.OrientationVertical)
 	for i, l := range lines {

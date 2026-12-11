@@ -79,6 +79,7 @@ type App struct {
 	doc       *Document
 	cur       *Node
 	treeItems map[string]*tv.TreeViewItem
+	movePick  *movePick // open move dialog, for tests
 	sortKey   string
 	sortDesc  bool
 	busy      bool
@@ -197,6 +198,7 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 		}
 	}
 	a.tree.Tree.OnExpanded = func(tv.ExpandedEvent) { a.refreshTreeIcons() }
+	a.setupTreeDrag()
 	a.tree.Tree.OnCollapsed = func(tv.CollapsedEvent) { a.refreshTreeIcons() }
 	a.tree.NodeContextMenu = func(it *tv.TreeViewItem) []widget.MenuItem {
 		n, ok := it.Tag.(*Node)
@@ -211,6 +213,8 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 			widget.MenuItem{Separator: true},
 			widget.MenuItem{Text: T("cmd.entryProps"), Icon: a.menuIcon("props"), OnClick: func() { a.entryProperties(n) }},
 			widget.MenuItem{Separator: true},
+			widget.MenuItem{Text: T("cmd.rename"), Shortcut: "F2", Disabled: !a.allowed("rename"), OnClick: func() { a.renameNode(n) }},
+			widget.MenuItem{Text: T("cmd.move"), Shortcut: "F6", Disabled: !a.allowed("move"), OnClick: func() { a.movePicker(n) }},
 			widget.MenuItem{Text: T("cmd.deleteDir"), Icon: a.menuIcon("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: func() { a.deleteNode(n) }},
 		)
 	}
@@ -309,6 +313,8 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 		{Key: widget.KeyDelete, Command: cmd(a.cmdDelete)},
 		{Key: widget.KeyInsert, Command: cmd(a.cmdAddFiles)},
 		{Key: widget.KeyF7, Command: cmd(a.cmdNewFolder)},
+		{Key: widget.KeyF2, Command: cmd(a.cmdRename)},
+		{Key: widget.KeyF6, Command: cmd(a.cmdMove)},
 		{Key: widget.KeyBackspace, Command: cmd(a.goUp)},
 		{Key: widget.KeyEnter, Mods: widget.ModAlt, Command: cmd(a.cmdEntryProperties)},
 	}
@@ -399,7 +405,7 @@ func (a *App) isEFS() bool { return a.doc != nil && a.doc.IsEFS() }
 // allowed — доступна ли правка cmd (save, saveas, replace, delete).
 // У EFS: замена при наличии редактора, сохранение после правки.
 func (a *App) allowed(cmd string) bool {
-	if cmd == "add" {
+	if cmd == "add" || cmd == "rename" || cmd == "move" {
 		return a.doc != nil && a.addWhyNot() == ""
 	}
 	if !a.isEFS() {
@@ -434,6 +440,7 @@ func (a *App) applyIcons() {
 	}
 	a.applyUpIcon()
 	a.styleViews()
+	a.tree.Tree.CanUserDragNodes = a.allowed("move")
 	a.root.SetIcon(Icon(IconImage, 16, fg))
 	a.refreshTreeIcons()
 }
@@ -477,6 +484,9 @@ func (a *App) buildMenus() {
 		{Text: a.addLabel("cmd.addFolder"), Disabled: !a.allowed("add"), OnClick: a.cmdAddFolder},
 		{Text: a.addLabel("cmd.newFolder"), Shortcut: "F7", Disabled: !a.allowed("add"), OnClick: a.cmdNewFolder},
 		{Text: a.addLabel("cmd.newLink"), Disabled: !a.allowed("add"), OnClick: a.cmdNewLink},
+		{Separator: true},
+		{Text: a.addLabel("cmd.rename"), Shortcut: "F2", Disabled: !a.allowed("rename"), OnClick: a.cmdRename},
+		{Text: a.addLabel("cmd.move"), Shortcut: "F6", Disabled: !a.allowed("move"), OnClick: a.cmdMove},
 		{Separator: true},
 		{Text: T("cmd.entryProps"), Icon: ic("props"), Shortcut: "Alt+Enter", OnClick: a.cmdEntryProperties},
 	}}
@@ -929,6 +939,8 @@ func (a *App) rowMenu(item any, _ int) []widget.MenuItem {
 		{Text: T("cmd.extract"), Icon: ic("extract"), Shortcut: "Ctrl+E", Disabled: !isFile, OnClick: a.cmdExtract},
 		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: !isFile || !a.allowed("replace"), OnClick: a.cmdReplace},
 		{Separator: true},
+		{Text: T("cmd.rename"), Shortcut: "F2", Disabled: !a.allowed("rename"), OnClick: func() { a.renameNode(n) }},
+		{Text: T("cmd.move"), Shortcut: "F6", Disabled: !a.allowed("move"), OnClick: func() { a.movePicker(n) }},
 		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: a.cmdDelete},
 		{Separator: true},
 		{Text: T("cmd.addHere"), SubItems: a.addMenuItems(rowDir(a, n))},

@@ -321,6 +321,29 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 				}
 				return nil
 			}},
+			{"8i-efs-rename.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("etc/banner"); n != nil {
+					a.showDir(n.Parent, n.Path)
+					a.renameNode(n)
+				}
+				return nil
+			}},
+			{"8j-efs-move.png", func() error {
+				closeModal()
+				a.movePick = nil
+				if n := a.doc.Tree.Find("etc/banner"); n != nil {
+					a.movePicker(n)
+					a.movePick.selectPick("bin")
+				}
+				return nil
+			}},
+			{"8k-efs-moved.png", func() error {
+				if a.movePick != nil {
+					a.movePick.accept()
+				}
+				return nil
+			}},
 		}
 		steps = append(steps[:8], append(extra, steps[8:]...)...)
 	}
