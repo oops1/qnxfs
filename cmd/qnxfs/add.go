@@ -19,6 +19,7 @@ type attrFlags struct {
 	mode     string
 	uid, gid uint
 	compress bool
+	elf      string // IFS only; "" means raw
 }
 
 func (a *attrFlags) register(fs *flag.FlagSet) {
@@ -80,6 +81,7 @@ func cmdAdd(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		a.register(fs)
 		fs.BoolVar(&recursive, "r", false, "add a local directory tree (files and directories)")
 		fs.BoolVar(&a.compress, "z", false, "store files UCL-compressed when that saves space")
+		fs.StringVar(&a.elf, "elf", "", "IFS only: ELF handling raw|process|auto (default raw)")
 	})
 	if err != nil {
 		return err
@@ -103,6 +105,9 @@ func cmdAdd(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 			return err
 		}
 		return addIFS(ied, image, dest, local, recursive, &a, &o, stdout, stderr)
+	}
+	if a.elf != "" {
+		return usageError("-elf applies to IFS images only")
 	}
 	ed, err := editEFS(image, "add", sel)
 	if err != nil {

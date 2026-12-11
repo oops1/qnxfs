@@ -35,6 +35,8 @@ type NewAttrs struct {
 	Mode     uint32 // permission bits; type bits are set
 	UID, GID uint32
 	Mtime    uint32
+	ELF      ELFMode // files only; zero stores content as given
+	ELFData  ELFData
 }
 
 // AddInfo describes an added entry.
@@ -43,6 +45,7 @@ type AddInfo struct {
 	Ino          uint32 // new inode number
 	DirentGrowth int    // growth of hdr_dir_size, or new table room
 	Relocated    bool   // dirent table moved to the image end
+	ELF          ELFReport
 }
 
 // AddFile creates a regular file; the parent directory must exist.
@@ -534,7 +537,18 @@ func (ed *Editor) add(path string, kind EntryKind, content []byte, target string
 	if err != nil {
 		return AddInfo{}, err
 	}
+	var ep *elfPlan
+	var rep ELFReport
+	if kind == KindFile && a != nil {
+		if ep, rep, err = ed.elfPlanFor(content, a.ELF, a.ELFData); err != nil {
+			return AddInfo{ELF: rep}, err
+		}
+	}
 	at := ed.attrsFor(p, kind, isELF(content), a)
+	if ep != nil {
+		content = ep.pre
+		ino, at.Mode = ep.ino(ino), ep.mode(at.Mode)
+	}
 	var head []byte
 	switch kind {
 	case KindFile:
@@ -563,12 +577,19 @@ func (ed *Editor) add(path string, kind EntryKind, content []byte, target string
 	if err != nil {
 		return AddInfo{}, err
 	}
-	info := AddInfo{Ino: ino, Size: len(content), DirentGrowth: plan.growth, Relocated: plan.relocated}
+	info := AddInfo{Ino: ino, Size: len(content), DirentGrowth: plan.growth, Relocated: plan.relocated, ELF: rep}
 	size := plan.size
 	if kind == KindFile {
 		info.Offset = size - 4
 		if len(content) > 0 {
 			info.Offset = ed.dataOffset(size-4, content)
+			if ep != nil {
+				info.Offset = ep.offset(size - 4)
+				if content, err = ep.process(info.Offset); err != nil {
+					return AddInfo{ELF: ep.report}, err
+				}
+				info.ELF = ep.report
+			}
 			size = alignUp(info.Offset+len(content), 4) + 4
 			if size > math.MaxUint32 {
 				return AddInfo{}, ErrTooLarge

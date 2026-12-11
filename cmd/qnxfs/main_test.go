@@ -543,3 +543,81 @@ func TestCLIIFSRmBatch(t *testing.T) {
 		}
 	}
 }
+
+// tinyELF is an ARM executable with two loads and no sections.
+func tinyELF(machine uint16) []byte {
+	b := make([]byte, 52+2*32+256)
+	copy(b, "\x7fELF\x01\x01\x01")
+	le.PutUint16(b[16:], 2)
+	le.PutUint16(b[18:], machine)
+	le.PutUint32(b[28:], 52)
+	le.PutUint16(b[40:], 52)
+	le.PutUint16(b[42:], 32)
+	le.PutUint16(b[44:], 2)
+	for i, v := range [][8]uint32{
+		{1, 0, 0x8048000, 0x8048000, 0x100, 0x100, 5, 0x1000},
+		{1, 0x100, 0x8049100, 0x8049100, 0x74, 0x90, 6, 0x1000},
+	} {
+		for k, x := range v {
+			le.PutUint32(b[52+i*32+k*4:], x)
+		}
+	}
+	return b
+}
+
+func TestCLIIFSAddELF(t *testing.T) {
+	dir := t.TempDir()
+	boot := bootImage(buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "bin", mode: 0o040755},
+		{path: "bin/hello", mode: 0o100755, data: []byte("hello world\n")},
+	}))
+	le.PutUint16(boot[10:], 40)
+	le.PutUint32(boot[20:], 0x80000000)
+	image := filepath.Join(dir, "boot.ifs")
+	if err := os.WriteFile(image, boot, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	arm, sh := filepath.Join(dir, "arm"), filepath.Join(dir, "sh")
+	if err := os.WriteFile(arm, tinyELF(40), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sh, tinyELF(42), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errs, code := runCLI(t, "add", "-elf", "bogus", image, "bin/x", arm); code != 2 || !strings.Contains(errs, "-elf must be") {
+		t.Fatalf("bad -elf: %d %s", code, errs)
+	}
+	if _, errs, code := runCLI(t, "add", "-no-backup", "-elf", "process", image, "bin/sh4", sh); code != 1 || !strings.Contains(errs, "cannot be processed") {
+		t.Fatalf("wrong machine: %d %s", code, errs)
+	}
+	_, errs, code := runCLI(t, "add", "-no-backup", "-elf", "process", image, "bin/arm", arm)
+	if code != 0 || !strings.Contains(errs, "elf /bin/arm: processed") {
+		t.Fatalf("process: %d %s", code, errs)
+	}
+	_, errs, code = runCLI(t, "add", "-no-backup", "-elf", "auto", image, "bin/sh4", sh)
+	if code != 0 || !strings.Contains(errs, "elf /bin/sh4: stored raw") {
+		t.Fatalf("auto: %d %s", code, errs)
+	}
+	_, errs, code = runCLI(t, "replace", "-no-backup", "-elf", "auto", image, "bin/hello", arm)
+	if code != 0 || !strings.Contains(errs, "elf /bin/hello: processed") {
+		t.Fatalf("replace: %d %s", code, errs)
+	}
+	img, err := qnxifs.Parse(mustRead(t, image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range img.Entries {
+		processed := e.Ino&qnxifs.InoProcessed != 0
+		if want := e.Path == "bin/arm" || e.Path == "bin/hello"; processed != want {
+			t.Fatalf("%s: ino %#x", e.Path, e.Ino)
+		}
+		if processed && (0x80000000+256+e.Offset)%4096 != 0 {
+			t.Fatalf("%s at %#x: wrong page phase", e.Path, e.Offset)
+		}
+	}
+	_, efs := efsFile(t)
+	if _, errs, code := runCLI(t, "add", "-elf", "auto", efs, "x", arm); code != 2 || !strings.Contains(errs, "IFS images only") {
+		t.Fatalf("efs: %d %s", code, errs)
+	}
+}

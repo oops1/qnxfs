@@ -32,7 +32,39 @@ func ifsAttrs(a *attrFlags, mtime uint32) (*qnxifs.NewAttrs, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &qnxifs.NewAttrs{Mode: e.Mode, UID: e.UID, GID: e.GID, Mtime: e.Mtime}, nil
+	mode, err := parseELFMode(a.elf)
+	if err != nil {
+		return nil, err
+	}
+	return &qnxifs.NewAttrs{Mode: e.Mode, UID: e.UID, GID: e.GID, Mtime: e.Mtime, ELF: mode}, nil
+}
+
+func parseELFMode(s string) (qnxifs.ELFMode, error) {
+	switch s {
+	case "", "raw":
+		return qnxifs.ELFRaw, nil
+	case "process":
+		return qnxifs.ELFProcess, nil
+	case "auto":
+		return qnxifs.ELFAuto, nil
+	}
+	return 0, usageError("-elf must be raw, process or auto")
+}
+
+// printELF reports ELF processing of one file.
+func printELF(w io.Writer, p string, mode qnxifs.ELFMode, r qnxifs.ELFReport) {
+	p = "/" + strings.Trim(p, "/")
+	switch {
+	case r.Processed:
+		data := "copied to RAM"
+		if r.DataInPlace {
+			data = "used in place"
+		}
+		fmt.Fprintf(w, "elf %s: processed, %d sections removed, kept %v, %d bytes zeroed, text paddr %#x, data %s\n",
+			p, len(r.Removed), r.Kept, r.ZeroedBytes, r.TextPaddr, data)
+	case mode == qnxifs.ELFAuto && r.Reason != "" && !strings.Contains(r.Reason, qnxifs.ErrNotELF.Error()):
+		fmt.Fprintf(w, "elf %s: stored raw: %s\n", p, r.Reason)
+	}
 }
 
 // ifsIsDir reports a directory, with or without its own dirent.
@@ -48,7 +80,7 @@ func ifsIsDir(ed *editSession, p string) bool {
 	return p == ""
 }
 
-const ifsCaveat = "note: content is stored as given (no ELF processing); boot scripts are not updated\n"
+const ifsCaveat = "note: boot scripts are not updated\n"
 
 func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrFlags, o *outputFlags, stdout, stderr io.Writer) error {
 	if !recursive {
@@ -68,7 +100,8 @@ func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrF
 		if err != nil {
 			return fmt.Errorf("%w; nothing written", pathHint(err, dest))
 		}
-		fmt.Fprintf(stdout, "added /%s (%d bytes at %#x, %s)\n", strings.Trim(dest, "/"), len(content), info.Offset, relocNote(ed, info))
+		fmt.Fprintf(stdout, "added /%s (%d bytes at %#x, %s)\n", strings.Trim(dest, "/"), info.Size, info.Offset, relocNote(ed, info))
+		printELF(stderr, dest, at.ELF, info.ELF)
 		fmt.Fprint(stderr, ifsCaveat)
 		return ed.finish(image, o, stdout)
 	}
@@ -111,6 +144,9 @@ func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrF
 					return err2
 				}
 				info, err = ed.AddFile(target, content, at)
+				if err == nil {
+					printELF(stderr, target, at.ELF, info.ELF)
+				}
 				files++
 			default:
 				fmt.Fprintf(stderr, "skipping %s (not a regular file or directory)\n", p)

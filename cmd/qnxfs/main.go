@@ -22,10 +22,10 @@ const usage = `usage:
   qnxfs [-format F] [-image N] cat     [-image N] [-raw] IMAGE PATH
   qnxfs [-format F] [-image N] extract [-image N] IMAGE DIR
   qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
-  qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
+  qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] [-elf E] IMAGE PATH FILE
   qnxfs             [-image N] mark    [-image N] [-o OUT] [-no-backup] [-kind K] [-version N] [-raw W] IMAGE
   qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
-  qnxfs [-format F] [-image N] add     [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-r] IMAGE DEST LOCAL
+  qnxfs [-format F] [-image N] add     [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-elf E] [-r] IMAGE DEST LOCAL
   qnxfs [-format F] [-image N] mkdir   [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
   qnxfs [-format F] [-image N] mv      [-image N] [-o OUT] [-no-backup] IMAGE SRC DST
 
@@ -45,8 +45,11 @@ local modification time; -z (EFS only) stores files UCL-compressed;
 owner; mkdir -p creates missing parents. mv renames or moves an entry
 with its subtree; a DST that is a directory receives SRC under its own
 name, like mv. In IFS images new data is appended, the dirent table
-grows in place or moves to the image end, files are stored as given
-(no ELF processing) and boot scripts are not updated.
+grows in place or moves to the image end and boot scripts are not
+updated. -elf (IFS add and replace) handles ELF programs and libraries:
+raw (default) stores them as given; process prepares them like mkifs
+(sections stripped, placed and addressed to run in place) or fails;
+auto processes ELF files of the image's machine and stores the rest raw.
 mark (IFS only) prints the image mark kept by some boot loaders in the
 startup header; -kind application|emergency|none, -version N or -raw W
 (whole word) set it. Only the mark and the checksum words change.
@@ -650,7 +653,11 @@ func cmdRm(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 
 func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	var o outputFlags
-	fs, err := cmdFlags("replace", args, sel, stderr, o.register)
+	var elf string
+	fs, err := cmdFlags("replace", args, sel, stderr, func(fs *flag.FlagSet) {
+		o.register(fs)
+		fs.StringVar(&elf, "elf", "", "IFS only: ELF handling raw|process|auto (default raw)")
+	})
 	if err != nil {
 		return err
 	}
@@ -667,16 +674,24 @@ func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return err
 	}
 	if l.efs != nil {
+		if elf != "" {
+			return usageError("-elf applies to IFS images only")
+		}
 		return replaceEFS(l, image, path, content, &o, stdout)
+	}
+	mode, err := parseELFMode(elf)
+	if err != nil {
+		return err
 	}
 	ed, err := newEditSession(l)
 	if err != nil {
 		return err
 	}
-	info, err := ed.Replace(path, content)
+	info, err := ed.ReplaceWith(path, content, qnxifs.ReplaceOptions{ELF: mode})
 	if err != nil {
 		return pathHint(err, path)
 	}
+	printELF(stderr, path, mode, info.ELF)
 	if info.InPlace {
 		fmt.Fprintf(stdout, "replaced %s in place at %#x (%d -> %d bytes)\n", path, info.NewOffset, info.OldSize, info.NewSize)
 	} else {

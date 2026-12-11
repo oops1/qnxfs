@@ -34,6 +34,7 @@ type ReplaceInfo struct {
 	OldOffset, NewOffset int  // relative to image header
 	OldSize, NewSize     int
 	BootFile             bool // listed in BootIno or ScriptIno
+	ELF                  ELFReport
 }
 
 // Editor edits an IFS image in memory without moving untouched data.
@@ -406,6 +407,10 @@ func (ed *Editor) isBoot(e *Entry) bool {
 
 // Replace replaces the content of a regular file.
 func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
+	return ed.replace(path, content, nil)
+}
+
+func (ed *Editor) replace(path string, content []byte, ep *elfPlan) (ReplaceInfo, error) {
 	e := ed.lookup(path)
 	if e == nil {
 		return ReplaceInfo{}, fmt.Errorf("%w: %s", ErrNotFound, path)
@@ -435,13 +440,16 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 		next, last = h.DirOffset, false // relocated table
 	}
 	capacity := max(next-e.Offset, 0)
+	if ep != nil && !ep.fits(e.Offset) {
+		capacity, last = -1, false // wrong page phase
+	}
 
 	imageSize := h.ImageSize
 	off := e.Offset
 	switch {
 	case n == 0:
 		info.InPlace = true
-	case movable && (n <= capacity || last):
+	case movable && (n <= capacity || last) && capacity >= 0:
 		info.InPlace = true
 		if end := e.Offset + n; end+4 > imageSize {
 			imageSize = alignUp(end, 4) + 4
@@ -452,7 +460,10 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 			align = 4096
 		}
 		off = alignUp(h.ImageSize-4, align)
-		if isELF(content) && align != 4096 {
+		switch {
+		case ep != nil:
+			off = ep.offset(h.ImageSize - 4)
+		case isELF(content) && align != 4096:
 			off = ed.dataOffset(h.ImageSize-4, content)
 		}
 		imageSize = alignUp(off+n, 4) + 4
@@ -462,6 +473,15 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 		return ReplaceInfo{}, ErrTooLarge
 	}
 	idx := ed.indexOf(e)
+	ino, mode := e.Ino, e.Mode
+	if ep != nil {
+		var err error
+		if content, err = ep.process(off); err != nil {
+			return ReplaceInfo{}, err
+		}
+		info.ELF = ep.report
+		ino, mode = ep.ino(ino), ep.mode(mode)
+	}
 	w := ed.begin(imageSize - h.ImageSize)
 	w.resize(imageSize)
 	switch {
@@ -478,13 +498,15 @@ func (ed *Editor) Replace(path string, content []byte) (ReplaceInfo, error) {
 	case movable:
 		w.zero(e.Offset, e.Size)
 	}
+	w.putU32(e.DirentOffset+4, ino)
+	w.putU32(e.DirentOffset+8, mode)
 	w.putU32(e.DirentOffset+direntOffsetField, uint32(info.NewOffset))
 	w.putU32(e.DirentOffset+direntSizeField, uint32(n))
 	w.putU32(8, uint32(imageSize))
 	if err := ed.finish(w); err != nil {
 		return ReplaceInfo{}, err
 	}
-	ed.noteReplace(idx, content, info.NewOffset)
+	ed.noteReplace(idx, content, info.NewOffset, ino, mode)
 	return info, nil
 }
 
