@@ -59,6 +59,11 @@ func BuildTree(entries []qnxifs.Entry) *Node {
 		e := &entries[i]
 		p := cleanPath(e.Path)
 		n := ensure(p)
+		if n.Entry != nil && p != "" && !(n.IsDir() && e.Kind == qnxifs.KindDir) {
+			// same path twice: keep both rows
+			n = &Node{Name: n.Name, Path: p, Parent: n.Parent}
+			n.Parent.Children = append(n.Parent.Children, n)
+		}
 		n.Entry = e
 	}
 	root.sortRec()

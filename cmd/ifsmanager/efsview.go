@@ -21,10 +21,13 @@ func (a *App) efsStatus() string {
 	}
 	if d.Editable() {
 		parts = append(parts, Tf("st.efsFree", HumanSize(d.efsFree)))
+		if d.efsReclaim > 0 {
+			parts = append(parts, Tf("st.efsReclaim", HumanSize(d.efsReclaim)))
+		}
 	} else {
 		parts = append(parts, T("st.readOnly"))
 	}
-	parts = append(parts, eccText(d.efsBadECC), checkText(d.efsCheck), Tf("st.entries", len(img.Entries)))
+	parts = append(parts, eccText(d), checkText(d.efsCheck), Tf("st.entries", len(img.Entries)))
 	if mp := img.Mountpoint; mp != "" {
 		parts = append(parts, Tf("st.mount", mp))
 	}
@@ -33,11 +36,14 @@ func (a *App) efsStatus() string {
 	return strings.Join(parts, "  ·  ")
 }
 
-func eccText(bad int) string {
-	if bad == 0 {
-		return T("st.eccOK")
+func eccText(d *Document) string {
+	switch {
+	case d.efsBadECC > 0:
+		return Tf("st.eccBad", d.efsBadECC)
+	case d.efsECCValid == 0 && d.efsNoECC > 0:
+		return T("st.eccNone")
 	}
-	return Tf("st.eccBad", bad)
+	return T("st.eccOK")
 }
 
 func checkText(err error) string {
@@ -70,7 +76,8 @@ func (a *App) efsProperties() {
 
 	sec(T("sec.efsCheck"))
 	add(T("p.heads"), d.efsHeads)
-	add(T("p.badECC"), d.efsBadECC)
+	add(T("p.eccMode"), T(map[bool]string{true: "p.eccYes", false: "p.eccNo"}[d.efs.HasECC]))
+	add(T("p.ecc"), Tf("p.eccCounts", d.efsECCValid, d.efsBadECC, d.efsNoECC))
 	if d.efsCheck == nil {
 		add(T("p.check"), T("p.checkOK"))
 	} else {
@@ -78,6 +85,7 @@ func (a *App) efsProperties() {
 	}
 	if d.Editable() {
 		add(T("p.editFree"), bytesH(d.efsFree))
+		add(T("p.reclaim"), bytesH(d.efsReclaim))
 		add(T("p.editMode"), T("p.editYes"))
 	} else {
 		add(T("p.editMode"), Tf("p.editNo", d.eedErr))

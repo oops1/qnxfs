@@ -235,7 +235,7 @@ func (c *chipBar) Draw(ctx widget.DrawContext) {
 		switch {
 		case i == 0 && c.app.doc != nil:
 			col, font = p.text, c.app.fonts.semi
-		case part == T("st.modified"):
+		case chipWarn(part):
 			col, font = warnColor(), c.app.fonts.semi
 		}
 		w := ctx.MeasureTextFont(part, statusPt, font)
@@ -554,4 +554,10 @@ func (a *App) cellCtx(bridge plainCtx) plainCtx {
 		return a.textCtx
 	}
 	return bridge
+}
+
+// chipWarn: chips drawn in the warning colour.
+func chipWarn(part string) bool {
+	bad := strings.SplitN(T("st.eccBad"), "%", 2)[0]
+	return part == T("st.modified") || part == T("st.checkBad") || part == T("st.readOnly") || strings.HasPrefix(part, bad)
 }

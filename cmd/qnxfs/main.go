@@ -441,6 +441,7 @@ func cmdExtract(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return err
 	}
 	files, skipped := 0, 0
+	seen := map[string]int{}
 	for i := range img.Entries {
 		e := &img.Entries[i]
 		target, err := safePath(dir, e.Path)
@@ -456,6 +457,12 @@ func cmdExtract(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 			data, ok := img.FileBytes(e)
 			if !ok {
 				return fmt.Errorf("%s: data out of bounds", e.Path)
+			}
+			// duplicate paths get a numbered suffix
+			seen[e.Path]++
+			if n := seen[e.Path]; n > 1 {
+				target = fmt.Sprintf("%s (%d)", target, n)
+				fmt.Fprintf(stderr, "duplicate path /%s saved as %s\n", e.Path, filepath.Base(target))
 			}
 			if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
 				err = os.WriteFile(target, data, os.FileMode(e.Mode&0o755|0o600))

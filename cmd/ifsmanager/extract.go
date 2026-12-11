@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,6 +79,7 @@ type ExtractStats struct {
 	Skipped          int // ссылки и устройства
 	Rejected         int // небезопасные пути
 	Failed           int
+	Renamed          int // duplicate paths saved with a suffix
 	Bytes            int64
 	FirstErr         error
 	RejectedExamples []string
@@ -102,6 +104,7 @@ func ExtractAll(entries []qnxifs.Entry, read FileReader, dest string) (ExtractSt
 			st.FirstErr = err
 		}
 	}
+	written := map[string]bool{}
 	for i := range entries {
 		e := &entries[i]
 		rel, err := SanitizePath(e.Path)
@@ -136,6 +139,11 @@ func ExtractAll(entries []qnxifs.Entry, read FileReader, dest string) (ExtractSt
 				fail(err)
 				continue
 			}
+			if written[strings.ToLower(target)] {
+				target = freeName(target, written)
+				st.Renamed++
+			}
+			written[strings.ToLower(target)] = true
 			if err := os.WriteFile(target, data, 0o644); err != nil {
 				fail(err)
 				continue
@@ -147,4 +155,16 @@ func ExtractAll(entries []qnxifs.Entry, read FileReader, dest string) (ExtractSt
 		}
 	}
 	return st, nil
+}
+
+// freeName: "name (2).ext" not yet written.
+func freeName(target string, written map[string]bool) string {
+	ext := filepath.Ext(target)
+	base := strings.TrimSuffix(target, ext)
+	for i := 2; ; i++ {
+		c := fmt.Sprintf("%s (%d)%s", base, i, ext)
+		if !written[strings.ToLower(c)] {
+			return c
+		}
+	}
 }
