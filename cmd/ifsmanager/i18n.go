@@ -598,7 +598,7 @@ var texts = map[string][2]string{
 	"msg.addedIFS":       {"Добавлено: файлов %d, папок %d, %s байт", "Added: %d files, %d folders, %s bytes"},
 	"msg.addedRelocated": {"(таблица записей перенесена в конец образа)", "(the entry table was moved to the end of the image)"},
 	"err.editGeneric":    {"Ошибка правки: %s", "Edit error: %s"},
-	"ifs.noSpace":        {"Образ вырос бы на %s байт, а до следующего образа свободно %s байт; не хватает %s байт.", "The image would grow by %s bytes, but only %s bytes are free before the next image; %s bytes short."},
+	"ifs.noSpace":        {"Образ вырос бы на %s байт (против файла на диске), а заполнитель до следующего образа — %s байт; не хватает %s байт.", "The image would grow by %s bytes (against the file on disk), but the padding before the next image is %s bytes; %s bytes short."},
 	"ifs.elfNote":        {"Программы (ELF) записываются как есть, без обработки, которую mkifs делает для запуска на месте (run-in-place). Это предупреждение показывается один раз за запуск.", "Programs (ELF) are stored as is, without the processing mkifs does for run-in-place. This note is shown once per run."},
 	"ifs.moveTitle":      {"Переименование и перенос в IFS", "Renaming and moving in IFS"},
 	"ifs.moveNote":       {"Загрузочный сценарий и программы ссылаются на пути текстом; при переименовании и переносе они не обновляются. Это предупреждение показывается один раз за запуск.", "The boot script and programs refer to paths as text; they are not updated by renaming or moving. This note is shown once per run."},
