@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"strings"
 
 	qnxifs "github.com/oops1/qnxfs/ifs"
@@ -21,49 +22,100 @@ func (d *Document) scriptEntry() *qnxifs.Entry {
 	return nil
 }
 
-// ScriptMentions — строки сценария с путём p (до 5) и их число.
-func (d *Document) ScriptMentions(p string) (lines []string, total int) {
-	p = strings.Trim(p, "/")
+// BootScript — разобранный загрузочный сценарий образа.
+func (d *Document) BootScript() (*qnxifs.Script, *qnxifs.Entry, error) {
 	e := d.scriptEntry()
-	if p == "" || e == nil {
-		return nil, 0
+	if e == nil {
+		return nil, nil, qnxifs.ErrNotFound
 	}
 	data, err := d.ReadEntry(e)
 	if err != nil {
-		return nil, 0
+		return nil, e, err
 	}
-	for _, l := range strings.FieldsFunc(string(data), func(r rune) bool { return r == '\n' || r == 0 || r == '\r' }) {
-		if !mentions(l, p) {
-			continue
-		}
-		total++
-		if len(lines) < 5 {
-			lines = append(lines, printable(strings.TrimSpace(l)))
-		}
-	}
-	return lines, total
+	s, err := parseScript(data, d.img.Endian)
+	return s, e, err
 }
 
-// mentions: p в строке как целый путь или его начало.
-func mentions(line, p string) bool {
-	for i := 0; ; {
-		j := strings.Index(line[i:], p)
-		if j < 0 {
-			return false
-		}
-		j += i
-		before := j == 0 || strings.ContainsRune("/ \t\"'=:,;[]{}()", rune(line[j-1]))
-		k := j + len(p)
-		after := k == len(line) || !isNameByte(line[k])
-		if before && after {
-			return true
-		}
-		i = j + 1
+// parseScript разбирает сценарий в порядке байтов образа.
+func parseScript(data []byte, en qnxifs.Endian) (*qnxifs.Script, error) {
+	var o binary.ByteOrder = binary.LittleEndian
+	if en == qnxifs.BigEndian {
+		o = binary.BigEndian
 	}
+	return qnxifs.ParseScript(data, o)
 }
 
-func isNameByte(c byte) bool {
-	return c == '.' || c == '_' || c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+// isScriptEntry — e это загрузочный сценарий.
+func (d *Document) isScriptEntry(e *qnxifs.Entry) bool {
+	s := d.scriptEntry()
+	return s != nil && e != nil && s.Path == e.Path && s.Ino == e.Ino
+}
+
+// PlanMove — ссылки на путь и их новый вид, без правки.
+func (d *Document) PlanMove(n *Node, newPath string) []qnxifs.PathRef {
+	if d.IsEFS() || d.ed == nil || n == nil {
+		return nil
+	}
+	p, err := d.entryPath(n)
+	if err != nil || strings.Trim(newPath, "/") == strings.Trim(p, "/") {
+		return nil
+	}
+	refs, err := d.ed.MoveEx(p, newPath, qnxifs.RenameOptions{UpdateTextFiles: true, DryRun: true})
+	if err != nil {
+		return nil
+	}
+	return refs
+}
+
+// PathRefs — ссылки сценариев на запись и всё под ней.
+func (d *Document) PathRefs(n *Node) []qnxifs.PathRef {
+	if d.IsEFS() || d.ed == nil || n == nil {
+		return nil
+	}
+	p, err := d.entryPath(n)
+	if err != nil || p == "" {
+		return nil
+	}
+	return d.ed.FindPathRefs(p)
+}
+
+// refCounts — обновлено и не обновлено.
+func refCounts(refs []qnxifs.PathRef) (done, left int) {
+	for _, r := range refs {
+		if r.Applied {
+			done++
+		} else {
+			left++
+		}
+	}
+	return done, left
+}
+
+// refLine — одна ссылка для списка.
+func refLine(r qnxifs.PathRef) string {
+	where := Tf("refs.record", r.Record+1)
+	if r.Field == "line" {
+		where = Tf("refs.line", r.Record)
+	}
+	s := Tf("refs.item", DisplayPath(r.File), where, r.Field, printable(r.Old))
+	switch {
+	case !r.Exact:
+		s += " — " + T("refs.inexact")
+	case r.New != "":
+		s += " → " + printable(r.New)
+		if r.Applied {
+			s += " (" + T("refs.applied") + ")"
+		}
+	}
+	return s
+}
+
+func refLines(refs []qnxifs.PathRef) []string {
+	out := make([]string, len(refs))
+	for i, r := range refs {
+		out[i] = refLine(r)
+	}
+	return out
 }
 
 // printable заменяет управляющие байты точками.

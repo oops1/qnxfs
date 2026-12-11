@@ -26,6 +26,7 @@ type fxOpts struct {
 	validStartup   bool
 	zeroImagefs    bool // startup imagefs_size == 0
 	bootPath       string
+	scriptPath     string              // entry named by script_ino
 	frame          func([]byte) []byte // overrides the LZO/UCL chain
 }
 
@@ -56,7 +57,7 @@ func fxMode(k EntryKind) uint32 {
 }
 
 // buildFxFilesystem lays out header, dirents and data.
-func buildFxFilesystem(e enc, entries []fxEntry, dirSlack int, bootPath string) ([]byte, map[string]int) {
+func buildFxFilesystem(e enc, entries []fxEntry, dirSlack int, bootPath, scriptPath string) ([]byte, map[string]int) {
 	hl := align4(ImageHeaderSize + 1 + len(mountpoint))
 	var dirents [][]byte
 	sizes := make([]int, len(entries))
@@ -116,6 +117,9 @@ func buildFxFilesystem(e enc, entries []fxEntry, dirSlack int, bootPath string) 
 		if en.path == bootPath && bootPath != "" {
 			copy(fs[20:], e.u32(ino))
 		}
+		if en.path == scriptPath && scriptPath != "" {
+			copy(fs[36:], e.u32(ino))
+		}
 	}
 	for _, d := range dirents {
 		fs = append(fs, d...)
@@ -133,7 +137,7 @@ func buildFxFilesystem(e enc, entries []fxEntry, dirSlack int, bootPath string) 
 
 // buildFx wraps a filesystem into a container.
 func buildFx(e enc, entries []fxEntry, o fxOpts) *fxImage {
-	fs, offsets := buildFxFilesystem(e, entries, o.dirSlack, o.bootPath)
+	fs, offsets := buildFxFilesystem(e, entries, o.dirSlack, o.bootPath, o.scriptPath)
 	region := append(append(append([]byte(nil), o.pre...), fs...), o.post...)
 	fx := &fxImage{e: e, opts: o, offsets: offsets}
 	if o.bare {

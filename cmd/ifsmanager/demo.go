@@ -133,11 +133,93 @@ func demoBinary(n int, seed uint32) []byte {
 	return b
 }
 
+// demoELF — программа ELF32 LE: два сегмента, два раздела.
+func demoELF(machine, typ uint16, seed byte) []byte {
+	const hdr, ph, sh = 52, 32, 40
+	phEnd := hdr + 2*ph
+	textEnd := phEnd + 400
+	dataEnd := textEnd + 120
+	b := make([]byte, dataEnd)
+	for i := phEnd; i < dataEnd; i++ {
+		b[i] = byte(i*7) + seed
+	}
+	copy(b, "\x7fELF\x01\x01\x01")
+	vbase := uint32(0x08048000)
+	if typ == 3 {
+		vbase = 0
+	}
+	le.PutUint16(b[16:], typ)
+	le.PutUint16(b[18:], machine)
+	le.PutUint32(b[20:], 1)
+	le.PutUint32(b[24:], vbase+uint32(phEnd))
+	le.PutUint32(b[28:], hdr)
+	le.PutUint16(b[40:], hdr)
+	le.PutUint16(b[42:], ph)
+	le.PutUint16(b[44:], 2)
+	put := func(at int, v ...uint32) {
+		for k, x := range v {
+			le.PutUint32(b[at+k*4:], x)
+		}
+	}
+	put(hdr, 1, 0, vbase, vbase, uint32(textEnd), uint32(textEnd), 5, 0x1000)
+	dva := vbase + 0x1000 + uint32(textEnd)
+	put(hdr+ph, 1, uint32(textEnd), dva, dva, 120, 200, 6, 0x1000)
+	secs := []struct {
+		name string
+		body []byte
+	}{{".comment", []byte("demo builder\x00")}, {"QNX_info", []byte("DESCRIPTION=demo\x00")}}
+	strtab := []byte{0}
+	var names, offs []int
+	for _, s := range secs {
+		names = append(names, len(strtab))
+		strtab = append(append(strtab, s.name...), 0)
+		offs = append(offs, len(b))
+		b = append(b, s.body...)
+	}
+	shName := len(strtab)
+	strtab = append(strtab, ".shstrtab\x00"...)
+	strOff := len(b)
+	b = append(b, strtab...)
+	for len(b)%4 != 0 {
+		b = append(b, 0)
+	}
+	shoff, n := len(b), len(secs)+2
+	b = append(b, make([]byte, n*sh)...)
+	for i, s := range secs {
+		put(shoff+(i+1)*sh, uint32(names[i]), 1, 0, 0, uint32(offs[i]), uint32(len(s.body)), 0, 0, 1, 0)
+	}
+	put(shoff+(n-1)*sh, uint32(shName), 3, 0, 0, uint32(strOff), uint32(len(strtab)), 0, 0, 1, 0)
+	le.PutUint32(b[32:], uint32(shoff))
+	le.PutUint16(b[46:], sh)
+	le.PutUint16(b[48:], uint16(n))
+	le.PutUint16(b[50:], uint16(n-1))
+	return b
+}
+
+// demoScript — скомпилированный загрузочный сценарий демо.
+func demoScript() []byte {
+	path := []string{"PATH=/proc/boot:/bin"}
+	s := &qnxifs.Script{Records: []qnxifs.ScriptRecord{
+		{Type: qnxifs.ScriptDisplayMsg, Message: "Demo image starting\n"},
+		{Type: qnxifs.ScriptExternal, Flags: qnxifs.ScriptFlagBackground, Name: "/proc/boot/devc-con", Args: []string{"devc-con", "-n2"}, Env: path},
+		{Type: qnxifs.ScriptWaitfor, Path: "/dev/con1", Checks: 50},
+		{Type: qnxifs.ScriptReopen, Path: "/dev/con1", Checks: 50},
+		{Type: qnxifs.ScriptExternal, Flags: qnxifs.ScriptFlagBackground, Name: "logd", Args: []string{"logd"}, Env: path},
+		{Type: qnxifs.ScriptProcmgrSymlink, Target: "/proc/boot/libc.so.6", Link: "/usr/lib/ldqnx.so.2"},
+		{Type: qnxifs.ScriptExternal, Name: "/proc/boot/ksh", Args: []string{"ksh", "/etc/rc.d/rc.local"}, Env: path},
+		{Type: qnxifs.ScriptExternal, Flags: qnxifs.ScriptFlagSession | qnxifs.ScriptFlagBackground, Name: "/proc/boot/ksh", Args: []string{"sh"}, Env: path},
+	}}
+	b, err := s.Encode()
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
 // DemoEntries — содержимое встроенного демо-образа.
 func DemoEntries() []DemoEntry {
-	script := "[virtual=x86_64,multiboot] .bootstrap = {\n" +
-		"    startup-x86 -v\n    PATH=/proc/boot procnto-smp-instr\n}\n" +
-		"[+script] .script = {\n    devc-con -n2 &\n    reopen /dev/con1\n    [+session] sh &\n}\n"
+	script := demoScript()
+	rc := "#!/proc/boot/ksh\n/proc/boot/devc-con -n4 &\necho started\n"
 	hosts := "127.0.0.1   localhost\n192.168.1.10 target\n"
 	passwd := "root::0:0:Superuser:/root:/bin/sh\n"
 	motd := "Добро пожаловать в демо-образ QNX!\nЭтот файл — проверка текста UTF-8.\n"
@@ -147,11 +229,14 @@ func DemoEntries() []DemoEntry {
 		{Path: "proc", Mode: 0o040755, Ino: 2},
 		{Path: "proc/boot", Mode: 0o040755, Ino: 3},
 		{Path: "proc/boot/procnto-smp-instr", Mode: 0o100755, Ino: 10, Data: demoBinary(9000, 1)},
-		{Path: "proc/boot/.script", Mode: 0o100644, Ino: 11, Data: []byte(script)},
+		{Path: "proc/boot/.script", Mode: 0o100644, Ino: 11, Data: script},
 		{Path: "proc/boot/libc.so.6", Mode: 0o100755, Ino: 12, Data: demoBinary(70000, 2)},
 		{Path: "proc/boot/libc.so", Mode: 0o120777, Ino: 13, Target: "libc.so.6"},
 		{Path: "proc/boot/devc-con", Mode: 0o100755, Ino: 14, Data: demoBinary(3000, 3)},
+		{Path: "proc/boot/ksh", Mode: 0o100755, Ino: 15, Data: demoBinary(2500, 9)},
+		{Path: "proc/boot/logd", Mode: 0o100755, Ino: 16, Data: demoBinary(1500, 10)},
 		{Path: "etc", Mode: 0o040755, Ino: 4},
+		{Path: "etc/rc.d/rc.local", Mode: 0o100755, Ino: 23, Data: []byte(rc)},
 		{Path: "etc/hosts", Mode: 0o100644, Ino: 20, Data: []byte(hosts)},
 		{Path: "etc/passwd", Mode: 0o100600, Ino: 21, Data: []byte(passwd)},
 		{Path: "etc/motd", Mode: 0o100644, Ino: 22, Data: []byte(motd)},

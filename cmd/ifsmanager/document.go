@@ -243,6 +243,11 @@ func (d *Document) deleteSub(ed *qnxifs.Editor, n *Node) (int, error) {
 
 // Replace заменяет содержимое файла.
 func (d *Document) Replace(n *Node, content []byte) (qnxifs.ReplaceInfo, error) {
+	return d.ReplaceELF(n, content, qnxifs.ELFRaw)
+}
+
+// ReplaceELF — замена с режимом обработки ELF.
+func (d *Document) ReplaceELF(n *Node, content []byte, mode qnxifs.ELFMode) (qnxifs.ReplaceInfo, error) {
 	ed, err := d.editor()
 	if err != nil {
 		return qnxifs.ReplaceInfo{}, err
@@ -250,7 +255,7 @@ func (d *Document) Replace(n *Node, content []byte) (qnxifs.ReplaceInfo, error) 
 	if n.Entry == nil || n.Entry.Kind != qnxifs.KindFile {
 		return qnxifs.ReplaceInfo{}, qnxifs.ErrNotFile
 	}
-	info, err := ed.Replace(n.Entry.Path, content)
+	info, err := ed.ReplaceWith(n.Entry.Path, content, qnxifs.ReplaceOptions{ELF: elfModeFor(content, mode)})
 	d.refresh()
 	return info, err
 }

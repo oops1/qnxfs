@@ -82,14 +82,19 @@ type App struct {
 	movePick  *movePick // open move dialog, for tests
 	markDlg   *markForm // open mark dialog, for tests
 
-	ifsElfWarned  bool  // IFS: program note shown
-	ifsMoveWarned bool  // IFS: path note shown
-	moveChecked   bool  // IFS move confirmed, run it
-	propRows      []any // last properties shown, for tests
-	sortKey       string
-	sortDesc      bool
-	busy          bool
-	async         bool // фоновые операции через горутины
+	elfPick     *elfPick         // open ELF selector, for tests
+	elfLast     []ELFItem        // last ELF reports
+	refPick     *refPick         // open refs dialog, for tests
+	scriptDlg   *scriptView      // open script viewer, for tests
+	viewDecoded *widget.CheckBox // file viewer toggle, for tests
+	refsLast    []qnxifs.PathRef
+	moveOpts    qnxifs.RenameOptions // for the confirmed move
+	moveChecked bool                 // IFS move confirmed, run it
+	propRows    []any                // last properties shown, for tests
+	sortKey     string
+	sortDesc    bool
+	busy        bool
+	async       bool // фоновые операции через горутины
 
 	menu       *widget.MenuBar
 	tb         *widget.ToolBar
@@ -1365,13 +1370,14 @@ func (a *App) deleteNode(n *Node) {
 			a.doDelete(n, tree)
 		})
 	}
+	warn := a.deleteRefsText(n)
 	switch cnt := n.CountDescendants(); {
 	case !n.IsDir():
-		ask(T("del.title"), Tf("del.file", name), false)
+		ask(T("del.title"), Tf("del.file", name)+warn, false)
 	case cnt == 0:
-		ask(T("del.title"), Tf("del.emptyDir", name), false)
+		ask(T("del.title"), Tf("del.emptyDir", name)+warn, false)
 	default:
-		ask(T("del.treeTitle"), Tf("del.tree", name, cnt), true)
+		ask(T("del.treeTitle"), Tf("del.tree", name, cnt)+warn, true)
 	}
 }
 
@@ -1432,11 +1438,32 @@ func (a *App) replaceWith(n *Node, data []byte, src string) {
 		a.replaceEFS(n, data, src)
 		return
 	}
-	info, err := a.doc.Replace(n, data)
+	if !isELF(data) {
+		a.replaceIFS(n, data, src, qnxifs.ELFRaw)
+		return
+	}
+	pick := a.elfSelector(askWidth)
+	a.elfPick = pick
+	msg := Tf("rep.elfAsk", DisplayPath(n.Path), src)
+	pick.dlg = a.askButtons(T("rep.elfTitle"), msg, pick.parts, []string{T("rep.ok"), T("dlg.cancel")}, func(i int) {
+		a.elfPick = nil
+		if i == 0 {
+			a.keepELFMode(pick.mode())
+			a.replaceIFS(n, data, src, pick.mode())
+		}
+	})
+}
+
+// replaceIFS заменяет файл IFS в выбранном режиме ELF.
+func (a *App) replaceIFS(n *Node, data []byte, src string, mode qnxifs.ELFMode) {
+	info, err := a.doc.ReplaceELF(n, data, mode)
 	a.afterEdit(n.Path)
 	if err != nil {
-		if errors.Is(err, qnxifs.ErrTooLarge) {
+		switch {
+		case errors.Is(err, qnxifs.ErrTooLarge):
 			err = Errf("err.tooLarge", err)
+		case errors.Is(err, qnxifs.ErrELFUnsupported), errors.Is(err, qnxifs.ErrNotELF):
+			err = fmt.Errorf("%s\n%w", T("elf.failed"), err)
 		}
 		a.showErr(Tf("err.replace", DisplayPath(n.Path)), err)
 		return
@@ -1447,11 +1474,19 @@ func (a *App) replaceWith(n *Node, data []byte, src string) {
 	} else {
 		note = Tf("rep.moved", n.Name, FormatHex(info.OldOffset), FormatHex(info.NewOffset), FormatSize(info.OldSize), FormatSize(info.NewSize))
 	}
-	a.log.Info("файл заменён", "entry", n.Path, "src", src, "inPlace", info.InPlace, "boot", info.BootFile)
+	var list []ELFItem
+	if isELF(data) {
+		list = []ELFItem{{n.Path, info.ELF}}
+		done, raw := elfCounts(list)
+		note += "; " + Tf("elf.counts", done, raw)
+	}
+	a.log.Info("файл заменён", "entry", n.Path, "src", src, "inPlace", info.InPlace, "boot", info.BootFile, "elf", info.ELF.Processed)
 	a.setMsg(note)
 	if info.BootFile {
 		a.mb.ShowWarning(T("rep.bootTitle"), Tf("rep.boot", DisplayPath(n.Path), note))
+		return
 	}
+	a.showELFResult(list, mode)
 }
 
 // onDrop: файл на файловую строку — замена, иначе открытие.

@@ -1,17 +1,25 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"path"
 	"strings"
 
 	"github.com/oops1/qnxfs/efs"
+	qnxifs "github.com/oops1/qnxfs/ifs"
 )
 
 func cmdMv(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	var o outputFlags
-	flags, err := cmdFlags("mv", args, sel, stderr, o.register)
+	var ro qnxifs.RenameOptions
+	flags, err := cmdFlags("mv", args, sel, stderr, func(fs *flag.FlagSet) {
+		o.register(fs)
+		fs.BoolVar(&ro.UpdateScript, "script", false, "IFS: update paths in the boot script")
+		fs.BoolVar(&ro.UpdateTextFiles, "text", false, "IFS: update paths in text scripts in the image")
+		fs.BoolVar(&ro.DryRun, "n", false, "IFS: list path references, change nothing")
+	})
 	if err != nil {
 		return err
 	}
@@ -23,7 +31,10 @@ func cmdMv(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		return mvIFS(ied, image, src, dst, &o, stdout, stderr)
+		return mvIFS(ied, image, src, dst, ro, &o, stdout, stderr)
+	}
+	if ro != (qnxifs.RenameOptions{}) {
+		return usageError("-script, -text and -n apply to IFS images only")
 	}
 	ed, err := editEFS(image, "mv", sel)
 	if err != nil {

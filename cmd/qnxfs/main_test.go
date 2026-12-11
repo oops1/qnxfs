@@ -543,3 +543,143 @@ func TestCLIIFSRmBatch(t *testing.T) {
 		}
 	}
 }
+
+// tinyELF is an ARM executable with two loads and no sections.
+func tinyELF(machine uint16) []byte {
+	b := make([]byte, 52+2*32+256)
+	copy(b, "\x7fELF\x01\x01\x01")
+	le.PutUint16(b[16:], 2)
+	le.PutUint16(b[18:], machine)
+	le.PutUint32(b[28:], 52)
+	le.PutUint16(b[40:], 52)
+	le.PutUint16(b[42:], 32)
+	le.PutUint16(b[44:], 2)
+	for i, v := range [][8]uint32{
+		{1, 0, 0x8048000, 0x8048000, 0x100, 0x100, 5, 0x1000},
+		{1, 0x100, 0x8049100, 0x8049100, 0x74, 0x90, 6, 0x1000},
+	} {
+		for k, x := range v {
+			le.PutUint32(b[52+i*32+k*4:], x)
+		}
+	}
+	return b
+}
+
+func TestCLIIFSAddELF(t *testing.T) {
+	dir := t.TempDir()
+	boot := bootImage(buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "bin", mode: 0o040755},
+		{path: "bin/hello", mode: 0o100755, data: []byte("hello world\n")},
+	}))
+	le.PutUint16(boot[10:], 40)
+	le.PutUint32(boot[20:], 0x80000000)
+	image := filepath.Join(dir, "boot.ifs")
+	if err := os.WriteFile(image, boot, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	arm, sh := filepath.Join(dir, "arm"), filepath.Join(dir, "sh")
+	if err := os.WriteFile(arm, tinyELF(40), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sh, tinyELF(42), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errs, code := runCLI(t, "add", "-elf", "bogus", image, "bin/x", arm); code != 2 || !strings.Contains(errs, "-elf must be") {
+		t.Fatalf("bad -elf: %d %s", code, errs)
+	}
+	if _, errs, code := runCLI(t, "add", "-no-backup", "-elf", "process", image, "bin/sh4", sh); code != 1 || !strings.Contains(errs, "cannot be processed") {
+		t.Fatalf("wrong machine: %d %s", code, errs)
+	}
+	_, errs, code := runCLI(t, "add", "-no-backup", "-elf", "process", image, "bin/arm", arm)
+	if code != 0 || !strings.Contains(errs, "elf /bin/arm: processed") {
+		t.Fatalf("process: %d %s", code, errs)
+	}
+	_, errs, code = runCLI(t, "add", "-no-backup", "-elf", "auto", image, "bin/sh4", sh)
+	if code != 0 || !strings.Contains(errs, "elf /bin/sh4: stored raw") {
+		t.Fatalf("auto: %d %s", code, errs)
+	}
+	_, errs, code = runCLI(t, "replace", "-no-backup", "-elf", "auto", image, "bin/hello", arm)
+	if code != 0 || !strings.Contains(errs, "elf /bin/hello: processed") {
+		t.Fatalf("replace: %d %s", code, errs)
+	}
+	img, err := qnxifs.Parse(mustRead(t, image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range img.Entries {
+		processed := e.Ino&qnxifs.InoProcessed != 0
+		if want := e.Path == "bin/arm" || e.Path == "bin/hello"; processed != want {
+			t.Fatalf("%s: ino %#x", e.Path, e.Ino)
+		}
+		if processed && (0x80000000+256+e.Offset)%4096 != 0 {
+			t.Fatalf("%s at %#x: wrong page phase", e.Path, e.Offset)
+		}
+	}
+	_, efs := efsFile(t)
+	if _, errs, code := runCLI(t, "add", "-elf", "auto", efs, "x", arm); code != 2 || !strings.Contains(errs, "IFS images only") {
+		t.Fatalf("efs: %d %s", code, errs)
+	}
+}
+
+// scriptRecord builds one compiled boot script record.
+func scriptRecord(typ byte, fixed []byte, strs ...string) []byte {
+	b := append([]byte{0, 0, typ, 0}, fixed...)
+	for _, s := range strs {
+		b = append(append(b, s...), 0)
+	}
+	b = pad4(b)
+	b[0], b[1] = byte(len(b)), byte(len(b)>>8)
+	return b
+}
+
+func TestCLIIFSScriptMv(t *testing.T) {
+	dir := t.TempDir()
+	var script []byte
+	script = append(script, scriptRecord(3, nil, "boot\n")...)
+	script = append(script, scriptRecord(0, []byte{0, 0x20, 0, 0, 0, 0, 2, 1}, "/bin/tool", "tool", "/etc/run.sh", "PATH=/bin:/sbin")...)
+	script = append(script, scriptRecord(1, []byte{50, 0}, "/dev/ser1")...)
+	script = append(script, 0, 0, 0, 0)
+	img := buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "bin", mode: 0o040755},
+		{path: "bin/tool", mode: 0o100755, data: []byte("\x7fELF\x00")},
+		{path: "boot.script", mode: 0o100644, data: script},
+		{path: "etc", mode: 0o040755},
+		{path: "etc/run.sh", mode: 0o100755, data: []byte("#!/bin/sh\n/bin/tool -x\n")},
+	})
+	le.PutUint32(img[36:], 4) // script_ino
+	le.PutUint32(img[len(img)-4:], qnxifs.ChecksumRegion(img[:len(img)-4], qnxifs.LittleEndian))
+	image := filepath.Join(dir, "s.ifs")
+	if err := os.WriteFile(image, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := out2(t, "script", image)
+	if !strings.Contains(out, "PATH=/bin:/sbin /bin/tool /etc/run.sh &") || !strings.Contains(out, "waitfor /dev/ser1 5") ||
+		!strings.Contains(out, "display_msg boot") {
+		t.Fatalf("script:\n%s", out)
+	}
+	out = out2(t, "mv", "-n", image, "bin/tool", "bin/t2")
+	if !strings.Contains(out, "3 path references") || !bytes.Equal(mustRead(t, image), img) {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	_, errs, code := runCLI(t, "mv", "-no-backup", image, "bin", "sbin2")
+	if code != 0 || !strings.Contains(errs, "warning: 3 path references") {
+		t.Fatalf("plain mv: %d %s", code, errs)
+	}
+	out = out2(t, "mv", "-no-backup", "-script", "-text", image, "sbin2/tool", "sbin2/tool2")
+	if strings.Contains(out, "updated") {
+		t.Fatalf("stale paths matched:\n%s", out)
+	}
+	out = out2(t, "mv", "-no-backup", "-script", "-text", image, "etc", "etc2")
+	if !strings.Contains(out, "(updated)") {
+		t.Fatalf("mv -script:\n%s", out)
+	}
+	if s := out2(t, "script", image); !strings.Contains(s, "/bin/tool /etc2/run.sh") {
+		t.Fatalf("after:\n%s", s)
+	}
+	_, efsImage := efsFile(t)
+	if _, errs, code := runCLI(t, "mv", "-script", efsImage, "a", "b"); code != 2 || !strings.Contains(errs, "IFS images only") {
+		t.Fatalf("efs: %d %s", code, errs)
+	}
+}

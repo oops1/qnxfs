@@ -117,6 +117,10 @@ func TestNoSpace(t *testing.T) {
 	n := a.doc.Tree.Find("proc/boot/libc.so.6")
 	a.showDir(n.Parent, n.Path)
 	a.replaceWith(n, demoBinary(int(n.Entry.Size)+DemoPadding+4096, 3), "big")
+	if a.elfPick == nil {
+		t.Fatal("нет выбора режима ELF")
+	}
+	a.elfPick.dlg.DefaultAction()
 	if avail, bounded, known := a.doc.Slack(); !known || !bounded || avail >= 0 {
 		t.Fatalf("запас после роста: %d %v %v", avail, bounded, known)
 	}
