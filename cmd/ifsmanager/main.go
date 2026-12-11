@@ -1,6 +1,6 @@
 // IFS Manager — файловый менеджер образов QNX IFS и EFS.
 //
-//	ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-log-level L] [-image N] [-shot DIR] [образ]
+//	ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-log-level L] [-image N] [-shot DIR] [-shot-size WxH] [образ]
 package main
 
 import (
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"image"
 	"image/color"
 	"io"
 	"log/slog"
@@ -60,6 +61,7 @@ func main() {
 	themeFlag := fs.String("theme", "", T("flag.theme"))
 	langFlag := fs.String("lang", "", T("flag.lang"))
 	formatFlag := fs.String("format", "auto", T("flag.format"))
+	sizeFlag := fs.String("shot-size", "", T("flag.shotSize"))
 	fs.Usage = func() {
 		fmt.Fprintln(&usage, T("fatal.usage"))
 		fs.PrintDefaults()
@@ -83,6 +85,11 @@ func main() {
 	}
 	format, fok := ParseFormat(*formatFlag)
 	bad = bad || !fok
+	var shotSize image.Point
+	if *sizeFlag != "" {
+		_, serr := fmt.Sscanf(*sizeFlag, "%dx%d", &shotSize.X, &shotSize.Y)
+		bad = bad || serr != nil || shotSize.X < 640 || shotSize.Y < 400
+	}
 	if *themeFlag != "" {
 		m, ok := ParseTheme(*themeFlag)
 		bad = bad || !ok
@@ -111,7 +118,7 @@ func main() {
 	}
 
 	if *shotDir != "" {
-		frames, err := RunShots(*shotDir, fs.Arg(0), *imageN-1, format, theme, lang, logger)
+		frames, err := RunShots(*shotDir, fs.Arg(0), *imageN-1, format, theme, lang, shotSize, logger)
 		if err != nil {
 			logger.Error("кадры", "err", err)
 			fatal(console, err.Error())
@@ -154,6 +161,7 @@ func main() {
 	win.SetResizable(true)
 	win.SetMinSize(800, 500)
 	win.SetMaxFPS(60)
+	win.SetTextQualityFromSystem(true) // ClearType как в системе; масштаб окно ведёт само
 	if err := win.SetIcon(Icon(IconImage, 16, color.RGBA{}), Icon(IconImage, 32, color.RGBA{}), Icon(IconImage, 48, color.RGBA{})); err != nil {
 		logger.Debug("значок окна", "err", err)
 	}

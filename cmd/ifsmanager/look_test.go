@@ -7,6 +7,7 @@ import (
 	"image"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -150,14 +151,14 @@ func opaque(img image.Image) int {
 
 func TestConfigRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "config.json")
-	if c, err := LoadConfig(p); err != nil || c != (Config{}) {
+	if c, err := LoadConfig(p); err != nil || !reflect.DeepEqual(c, Config{}) {
 		t.Fatalf("нет файла: %+v %v", c, err)
 	}
-	want := Config{Theme: "dark", Lang: "en", Width: 1300, Height: 800}
+	want := Config{Theme: "dark", Lang: "en", Width: 1300, Height: 800, LastImageDir: "x", Recent: []string{"a", "b"}}
 	if err := SaveConfig(p, want); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := LoadConfig(p); err != nil || got != want {
+	if got, err := LoadConfig(p); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("%+v %v", got, err)
 	}
 	if err := os.WriteFile(p, []byte("{"), 0o644); err != nil {

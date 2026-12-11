@@ -1,6 +1,7 @@
 package main
 
 import (
+	"image"
 	"image/png"
 	"io"
 	"log/slog"
@@ -17,7 +18,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 // Кадры без окна: файлы есть и не однотонные.
 func TestShots(t *testing.T) {
 	dir := t.TempDir()
-	frames, err := RunShots(dir, "", 0, FormatAuto, ThemeLight, LangRU, quiet)
+	frames, err := RunShots(dir, "", 0, FormatAuto, ThemeLight, LangRU, image.Point{}, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

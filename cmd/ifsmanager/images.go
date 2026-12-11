@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"image"
 	"image/color"
 	"strings"
 	"time"
@@ -54,12 +55,12 @@ func (a *App) updateImageUI() {
 	if multi != a.imgShown {
 		if multi {
 			a.imgDD.ApplyTheme(widget.CurrentTheme()) // добавлен после SetTheme
-			a.tb.AddChild(a.imgDD)
+			a.tb.AddChild(a.imgBox)
 		} else {
-			a.tb.RemoveChild(a.imgDD)
+			a.tb.RemoveChild(a.imgBox)
 		}
 		a.imgShown = multi
-		a.tb.SetBounds(a.tb.Bounds())
+		a.tbw.SetBounds(a.tb.Bounds())
 		a.tb.Invalidate()
 	}
 	a.buildMenus()
@@ -156,6 +157,15 @@ func (a *App) showSlack() {
 	}
 	a.slackLbl.TextColor = col
 	a.slackLbl.SetText(text)
+	w := 0
+	if text != "" {
+		w = widget.MeasureTextFontFor(a.slackLbl, text, statusPt, a.fonts.semi) + 32
+	}
+	if b := a.slackLbl.Bounds(); b.Dx() != w {
+		a.slackLbl.SetBounds(image.Rect(b.Min.X, b.Min.Y, b.Min.X+w, b.Max.Y))
+		a.statusRow.SetBounds(a.statusRow.Bounds())
+		a.statusRow.Invalidate()
+	}
 	a.slackLbl.Invalidate()
 }
 

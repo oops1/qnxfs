@@ -23,6 +23,8 @@ type Document struct {
 
 	efs      *efs.Image
 	efsStats efs.Stats
+	eed      *efs.Editor // nil — EFS только для чтения
+	eedErr   error
 	entries  []qnxifs.Entry // записи EFS в общей модели
 	ext      map[*qnxifs.Entry]*efs.Entry
 	heads    map[*qnxifs.Entry][]byte
@@ -136,7 +138,9 @@ func (d *Document) Switch(idx int) error {
 func (d *Document) Image() *qnxifs.Image { return d.img }
 
 // Dirty — есть несохранённые изменения.
-func (d *Document) Dirty() bool { return d.modified || d.ed != nil && d.ed.Dirty() }
+func (d *Document) Dirty() bool {
+	return d.modified || d.ed != nil && d.ed.Dirty() || d.eed != nil && d.eed.Dirty()
+}
 
 func (d *Document) refresh() {
 	d.img = d.ed.Image()
@@ -240,6 +244,9 @@ func (d *Document) Replace(n *Node, content []byte) (qnxifs.ReplaceInfo, error) 
 
 // Bytes — весь контейнер для записи на диск.
 func (d *Document) Bytes() ([]byte, error) {
+	if d.eed != nil {
+		return d.eed.Bytes(), nil
+	}
 	if d.ed == nil || !d.ed.Dirty() {
 		return d.container, nil
 	}
