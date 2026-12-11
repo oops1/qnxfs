@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"strings"
 
 	"github.com/oops1/qnxfs/efs"
@@ -37,13 +36,6 @@ func ParseFormat(s string) (DocFormat, bool) {
 	return FormatAuto, false
 }
 
-// ErrEFSReadOnly — правка EFS не поддерживается.
-var ErrEFSReadOnly error = efsROError{}
-
-type efsROError struct{}
-
-func (efsROError) Error() string { return T("msg.efsRO") }
-
 // headSize — сколько байт начала файла нужно классификатору.
 const headSize = 512
 
@@ -54,14 +46,27 @@ func (d *Document) openEFS() error {
 		return err
 	}
 	d.Format = FormatEFS
-	d.ReadOnly = ErrEFSReadOnly
-	if ed, eerr := openEFSEditor(d.container); eerr == nil && ed.Image() != nil {
+	if lerr := efsLock(img); lerr != nil {
+		d.eedErr = lerr
+	} else if ed, eerr := openEFSEditor(d.container); eerr == nil && ed.Image() != nil {
 		d.eed, img = ed, ed.Image()
 		d.container = ed.Bytes()
 	} else {
 		d.eedErr = eerr
 	}
+	d.ReadOnly = d.eedErr
 	d.setEFSImage(img)
+	return nil
+}
+
+// efsLock: edits need valid ECC and a clean check.
+func efsLock(img *efs.Image) error {
+	if n := img.VerifyECC(); n > 0 {
+		return Errf("err.efsBadECC", n)
+	}
+	if err := img.Check(); err != nil {
+		return Errf("err.efsCheck", err)
+	}
 	return nil
 }
 
@@ -79,6 +84,13 @@ func openEFSEditor(data []byte) (ed *efs.Editor, err error) {
 func (d *Document) setEFSImage(img *efs.Image) {
 	d.efs = img
 	d.efsStats = img.Stats()
+	d.efsBadECC = img.VerifyECC()
+	d.efsCheck = img.Check()
+	d.efsFree = img.Free()
+	d.efsHeads = 0
+	for i := range img.Units {
+		d.efsHeads += len(img.Units[i].Heads)
+	}
 	d.entries = make([]qnxifs.Entry, 0, len(img.Entries)+1)
 	src := make([]*efs.Entry, 0, len(img.Entries)+1)
 	src = append(src, &img.Root)
@@ -96,90 +108,74 @@ func (d *Document) setEFSImage(img *efs.Image) {
 	d.Tree = BuildTree(d.entries)
 }
 
-// EFSWhyNot — почему файл EFS нельзя заменить; "" — можно.
-func (d *Document) EFSWhyNot(e *qnxifs.Entry) string {
-	x := d.EFSEntry(e)
-	switch {
-	case x == nil || x.Kind != efs.KindFile:
-		return "efs.notFile"
-	case x.Compressed:
-		return "efs.compressed"
-	case d.eed == nil:
-		return "efs.noEditor"
-	}
-	return ""
-}
-
-// ReplaceSameSize переписывает содержимое файла EFS того же размера.
-func (d *Document) ReplaceSameSize(n *Node, content []byte) (extents int, err error) {
+// efsEdit runs op on the editor and refreshes the model.
+func (d *Document) efsEdit(op func(*efs.Editor) error) (err error) {
 	if d.eed == nil {
-		return 0, Errf("err.efsNoEditor", d.eedErr)
-	}
-	x := d.EFSEntry(n.Entry)
-	if x == nil {
-		return 0, efs.ErrNotFile
+		return Errf("err.efsLocked", d.eedErr)
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			err = Errf("err.editorPanic", r)
 		}
 	}()
-	if err := d.eed.ReplaceSameSize(x.Path, content); err != nil {
-		return 0, err
+	if err := op(d.eed); err != nil {
+		return err
 	}
 	d.modified = true
 	d.container = d.eed.Bytes()
-	if img := d.eed.Image(); img != nil {
-		d.setEFSImage(img)
-	}
-	if nx := d.EFSEntry(d.findEntry(n.Path)); nx != nil {
-		return len(nx.Extents), nil
-	}
-	return len(x.Extents), nil
+	d.setEFSImage(d.eed.Image())
+	return nil
 }
 
-// findEntryFor — общая запись для записи EFS.
-func (d *Document) findEntryFor(x *efs.Entry) *qnxifs.Entry {
-	for e, v := range d.ext {
-		if v == x {
-			return e
+// efsPath — путь записи в библиотеке EFS.
+func (d *Document) efsPath(n *Node) (string, error) {
+	if n == nil {
+		return "", efs.ErrNotFound
+	}
+	x := d.EFSEntry(n.Entry)
+	if x == nil {
+		return "", efs.ErrNotFound
+	}
+	return x.Path, nil
+}
+
+// ReplaceEFS stores new content of any size.
+func (d *Document) ReplaceEFS(n *Node, content []byte) (info efs.ReplaceInfo, err error) {
+	p, err := d.efsPath(n)
+	if err != nil {
+		return info, err
+	}
+	err = d.efsEdit(func(ed *efs.Editor) error {
+		info, err = ed.Replace(p, content)
+		return err
+	})
+	return info, err
+}
+
+// deleteEFS removes an entry; tree — recursively.
+func (d *Document) deleteEFS(n *Node, tree bool) (cnt int, err error) {
+	p, err := d.efsPath(n)
+	if err != nil {
+		return 0, err
+	}
+	err = d.efsEdit(func(ed *efs.Editor) error {
+		if tree {
+			cnt, err = ed.DeleteTree(p)
+			return err
 		}
-	}
-	return nil
+		cnt = 1
+		return ed.Delete(p)
+	})
+	return cnt, err
 }
 
-func (d *Document) findEntry(path string) *qnxifs.Entry {
-	if n := d.Tree.Find(path); n != nil {
-		return n.Entry
+// EFSNeed — extra bytes a replace would allocate.
+func (d *Document) EFSNeed(n *Node, size int) int {
+	x := d.EFSEntry(n.Entry)
+	if x == nil {
+		return 0
 	}
-	return nil
-}
-
-// PadWithSpaces дополняет repl пробелами до size байт.
-// Только для текста и только если repl короче.
-func PadWithSpaces(orig, repl []byte, size int) ([]byte, bool) {
-	if len(repl) >= size || !IsText(orig) || !IsText(repl) {
-		return nil, false
-	}
-	nl := len(orig) > 0 && orig[len(orig)-1] == '\n'
-	body := repl
-	if nl && len(body) > 0 && body[len(body)-1] == '\n' {
-		body = body[:len(body)-1]
-	}
-	out := make([]byte, 0, size)
-	out = append(out, body...)
-	pad := size - len(body)
-	if nl {
-		pad--
-	}
-	if pad < 0 {
-		return nil, false
-	}
-	out = append(out, bytes.Repeat([]byte{' '}, pad)...)
-	if nl {
-		out = append(out, '\n')
-	}
-	return out, true
+	return size - x.Size
 }
 
 // efsToEntry переводит запись EFS в общую модель.
@@ -247,7 +243,7 @@ func (d *Document) Mountpoint() string {
 	return d.img.Header.Mountpoint
 }
 
-// Editable — правки возможны (у EFS — замена того же размера).
+// Editable — правки возможны.
 func (d *Document) Editable() bool { return d.ed != nil || d.eed != nil }
 
 // ReadEntry читает содержимое файловой записи.

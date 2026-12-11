@@ -159,7 +159,10 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 			}
 			a.showDir(n.Parent, n.Path)
 			if a.isEFS() {
-				a.replaceWith(n, []byte("заменено\n"), "short.txt") // размер не совпал
+				a.efsWarned = true
+				orig, _ := a.doc.ReadFile(n)
+				grown := append(bytes.Clone(orig), bytes.Repeat([]byte("# добавлено из IFS Manager\n"), 80)...)
+				a.replaceWith(n, grown, "grown.txt") // growing replace
 				return nil
 			}
 			a.replaceWith(n, []byte("заменено из IFS Manager\n"), "shot.txt")
@@ -246,28 +249,38 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 		}
 	}
 	if a.isEFS() {
-		replaced := struct {
+		type step = struct {
 			name string
 			do   func() error
-		}{"8b-efs-replaced.png", func() error {
-			closeModal()
-			n := firstFile(a.doc.Tree, true, a)
-			if n == nil {
+		}
+		extra := []step{
+			{"8b-efs-deleted.png", func() error {
+				closeModal()
+				var victim *Node
+				keep := firstFile(a.doc.Tree, true, a)
+				a.doc.Tree.Walk(func(n *Node) {
+					if victim == nil && n.Entry != nil && n.Entry.Kind == qnxifs.KindFile && n != keep {
+						victim = n
+					}
+				})
+				if victim != nil {
+					a.showDir(victim.Parent, victim.Path)
+					a.doDelete(victim, false)
+				}
 				return nil
-			}
-			orig, _ := a.doc.ReadFile(n)
-			repl := bytes.ToUpper(orig)
-			if len(repl) != len(orig) {
-				repl = orig
-			}
-			a.efsWarned = true
-			a.replaceWith(n, repl, "upper.txt")
-			return nil
-		}}
-		steps = append(steps[:8], append([]struct {
-			name string
-			do   func() error
-		}{replaced}, steps[8:]...)...)
+			}},
+			{"8c-efs-nospace.png", func() error {
+				closeModal()
+				n := firstFile(a.doc.Tree, false, a)
+				if n == nil {
+					return nil
+				}
+				a.showDir(n.Parent, n.Path)
+				a.replaceWith(n, demoBinary(n.Entry.Size+a.doc.efsFree+4096, 7), "huge.bin")
+				return nil
+			}},
+		}
+		steps = append(steps[:8], append(extra, steps[8:]...)...)
 	}
 	for _, s := range steps {
 		if err := s.do(); err != nil {

@@ -2,10 +2,10 @@
 
 # qnxfs
 
-Go library and command-line tool for parsing and editing QNX IFS (Image File System) firmware images, and for reading QNX EFS (embedded flash filesystem) images with same-size content replacement.
+Go library and command-line tool for parsing and editing QNX IFS (Image File System) firmware images, and for reading and editing QNX EFS (embedded flash filesystem) images.
 
 - `ifs` - parser and editor for QNX IFS images.
-- `efs` - parser for QNX EFS (F3S) flash filesystem images; file content can be replaced in place with content of the same size.
+- `efs` - parser and editor for QNX EFS (F3S) flash filesystem images.
 - `lzo`, `ucl` - pure-Go LZO1X and UCL NRV2B block decoders and encoders.
 - `cmd/qnxfs` - command-line tool.
 - `cmd/ifsmanager` - graphical image manager ("IFS Manager"), a separate Go module.
@@ -25,7 +25,7 @@ Tested on real-world automotive QNX 6.x images (LZO and UCL).
 - Data that follows the image in the file is never shifted: the image may grow only into the padding after it (`ErrNoSpace` otherwise), see `Slack`.
 - Multi-image containers (for example a flash dump with a main and a backup boot image): `ScanImages`, `OpenEditorAt`.
 - LZO1X and UCL NRV2B encoders in pure Go, usable on their own.
-- Package `efs`: units, boot info, extents, directory tree, supersede chains, inflator LZO/UCL compressed files. Verified on real-world images that contain no deleted, superseded or compressed entries; those paths are covered by synthetic tests only. `efs.OpenEditor`: in-place replacement of a file's content with content of exactly the same size.
+- Package `efs`: units, boot info, extents, directory tree, supersede chains, inflator LZO/UCL compressed files. Verified on real-world images that contain no deleted, superseded or compressed entries; those paths are covered by synthetic tests only. `efs.OpenEditor`: delete and any-size replace, header ECC computed and verified.
 
 ## Install
 
@@ -126,24 +126,36 @@ st := img.Stats() // used, free and reclaimable bytes, extent and entry counters
 
 `efs.ParseWithLimits` and `efs.DefaultLimits` control the hostile-input limits. Entries that cannot be read are listed in `img.Omitted` instead of failing the whole parse.
 
-### Same-size replacement
+### Editing EFS
 
 ```go
 ed, err := efs.OpenEditor(data) // private copy; data is not modified
 if err != nil {
 	log.Fatal(err)
 }
-e, _ := ed.Lookup("etc/config.txt")
-content := bytes.Repeat([]byte{' '}, e.Size) // must be exactly e.Size bytes
-if err := ed.ReplaceSameSize("etc/config.txt", content); err != nil {
-	log.Fatal(err) // ErrSizeMismatch, ErrCompressed, ErrNotFile, ErrNotFound, ErrUnsupportedLayout
+info, err := ed.Replace("etc/config.txt", newContent) // any size
+if err != nil {
+	log.Fatal(err) // ErrNoSpace, ErrNotFile, ErrNotFound, ErrUnsupportedLayout, ErrInconsistent
 }
+fmt.Println(info.OldSize, "->", info.NewSize, "new extents:", info.NewExtents, "units:", info.UnitsTouched)
+err = ed.Delete("etc/old.conf")    // file, link, device or empty directory
+n, err := ed.DeleteTree("opt/demo") // recursive
+fmt.Println(ed.Free(), "bytes left for content")
 os.WriteFile("flash-new.efs", ed.Bytes(), 0o644)
 ```
 
-`ReplaceSameSize` overwrites the stored bytes of a regular file across its existing data extents, in chain order. Nothing else changes: extent headers, directory entries, stat fields, unit headers and all other bytes of the image stay as they were, so the output has the input's length and differs only inside the file's extents. Only the same size is supported because the ECC field of the extent headers is not understood, so no header can be rewritten; on real images that field does not depend on the extent text. Inflator-compressed files are refused with `ErrCompressed` (recompressing to an exact stored size is not attempted). Files whose text is shared with or overlaps another extent, and XIP extents, are refused with `ErrUnsupportedLayout`. The edit is all-or-nothing: the result is re-parsed and must list the same entries with the same extents. `ed.Image()`, `ed.ReadFile`, `ed.Dirty()` work as in the IFS editor; an unmodified editor returns the original bytes.
+The 32-byte extent headers carry a header ECC (bytes 12..14): three inverted Hamming codes, over bytes 18..23 (offset and size), the `next` pointer and the `super` pointer. `efs.HeaderECC` computes it, `img.VerifyECC()` counts headers that do not match, `img.Check()` runs a strict consistency check (ECC, LAST flags, no overlapping text, erased free gaps, no orphans, no shared extents). The status words are not covered by the ECC.
 
-**Untested on hardware - use at your own risk.** The per-unit MD5 stored in the unit header is not updated: on the real images examined it is identical for the same logical unit across images with different content, so it does not cover the data. No other checksum over extent text is known.
+The output image has the length of the input and is meant to be written to flash as a whole. The edits keep the structure that mkefs produces and touch nothing unrelated:
+
+- **Delete** clears one bit in the three status copies of the dirent and of every data extent (allocated -> deleted). Sibling chains stay as they are, as the flash driver leaves them. Space is not reclaimed.
+- **Replace** with a different size refills the file's existing extents in chain order. Growth goes into new extents in the free gaps of the units (lowest logical unit first; at most 16 KiB each, aligned, at least 1 KiB unless it is the last piece; one spare header slot stays free in each unit, as mkefs leaves it); the previous last extent gets its `next` pointer programmed and the previous last header of a unit loses its LAST flag. When the content shrinks, the extent where it ends gets a smaller size, its unused tail is erased (0xFF) and its `next` is cleared, the following extents are marked deleted. File size is the sum of extent sizes, so dirents and stat fields do not change. Same size on an uncompressed file is written in place (`ReplaceSameSize`, text bytes only). Compressed (inflator) files are stored uncompressed. Not enough free gap space -> `ErrNoSpace` with the needed and available numbers, nothing changed.
+- Growth and delete only clear bits (as programming flash does). Shrinking rewrites an already programmed size and `next` pointer and erases the tail; flash could not do that without an erase, but the result looks like a fresh mkefs image.
+- Every edit is all-or-nothing: the result is re-parsed, must pass `Check()` and must list the same entries (except the edited ones) with the same extents.
+- Unit headers, their MD5, ages and erase counters are never touched (the MD5 does not depend on unit content).
+- Files with superseded or split extents and XIP extents are refused for resizing (`ErrUnsupportedLayout`); `ReplaceSameSize` still works for them.
+
+**Verified only by this library's own reader and consistency checker, not on hardware - use at your own risk.** Unknowns: the ECC of the `super` pointer is inferred from the structure (real images contain only erased `super` pointers); big-endian images are assumed to use the bytes as stored; how the driver treats the reserved header slot and its reclaim policy are inferred from mkefs output.
 
 ## Editing policy and caveats
 
@@ -160,7 +172,7 @@ The guiding rule is minimal disturbance. Executables in an IFS run in place (XIP
 - **Data after the image is not shifted.** If something follows the boot image's `stored_size` (often the next image at a fixed flash address), the file length does not change: the image can grow only into the leading filler (`0xFF` or `0x00`) after it, otherwise `Bytes()` returns `ErrNoSpace` with "needed / available" numbers. When the image shrinks, the difference is filled with the same filler (or `0xFF` if there was none). An image that ends at the end of the file can grow and shrink freely. For a bare `imagefs`, everything after `image_size` is still shifted along with the growth.
 - Container bytes before the startup header, data after the image (subject to the rule above), and filesystem-region bytes before the `imagefs` header and after `image_size` are preserved as is.
 - An unmodified editor (`Dirty() == false`) returns exactly the original bytes from `Bytes()`.
-- **EFS** supports only same-size replacement of uncompressed regular files (see above); the per-unit MD5 and the extent header ECC are not touched. Untested on hardware.
+- **EFS** edits keep the file length and the mkefs layout; see "Editing EFS" above. Untested on hardware.
 - **No new files yet.** Adding files would require growing the dirent area and shifting data. There is no rename either.
 
 Recompressed blocks are verified only by this project's own decoders, not by the vendor's boot code. Test every edited image on the real hardware, and keep the original. You use the tool at your own risk.
@@ -187,8 +199,8 @@ qnxfs info    IMAGE                      headers, compression, checksums, slack,
 qnxfs ls      IMAGE                      mode, uid/gid, size, offset, path (link -> target)
 qnxfs cat     [-raw] IMAGE PATH          file content to stdout
 qnxfs extract IMAGE DIR                  regular files and directories into DIR
-qnxfs rm      [-r] [-o OUT] IMAGE PATH...   delete (IFS only)
-qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file (EFS: same size only)
+qnxfs rm      [-r] [-o OUT] IMAGE PATH...   delete (EFS: marked deleted)
+qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file
 ```
 
 The format is detected from the content: an EFS flash filesystem is read as EFS, anything else as IFS.
@@ -206,7 +218,7 @@ Flags go before positional arguments. Without `-image`, `info` first prints one 
 
 Without `-o` the image is edited in place through a temporary file and a rename; the previous image stays in `IMAGE.bak`. `extract` rejects paths with `..`, absolute paths and drive letters, and skips symbolic links and devices with a message.
 
-On EFS images `replace` works only when FILE has exactly the stored size of PATH: the content is overwritten in place, the output has the same length, `-o`, `IMAGE.bak` and `-no-backup` behave as for IFS, and the command prints the path, the size and the extents written. A different size, a compressed target, a directory, a symbolic link or a device is an error (exit code 1) and nothing is written. `rm` on EFS fails and writes nothing. For EFS, `info` prints the unit layout (size, data/spare/erased counts, alignment), boot revision, mountpoint, root pointer, entry counts, compressed files, stored and uncompressed bytes, space statistics, omitted entries and trailing bytes. `ls` uses the same columns as for IFS, without the offset; the size of a compressed file is its uncompressed size, followed by a `z` marker. `cat` and `extract` write decompressed content; `extract` skips symbolic links and devices with a message.
+On EFS images `rm` (`-r` for trees) and `replace` (any size) edit as described in "Editing EFS"; the output has the same length, `-o`, `IMAGE.bak` and `-no-backup` behave as for IFS. `replace` prints the old and new size, new and freed extents and touched units (same size: the extents written in place); both print the free space left. The result is re-checked before it is written. Not enough space, a directory, a symbolic link, a device or a non-empty directory without `-r` is an error (exit code 1) and nothing is written. For EFS, `info` prints the unit layout (size, data/spare/erased counts, alignment), boot revision, mountpoint, root pointer, entry counts, compressed files, stored and uncompressed bytes, space statistics, header ECC check, consistency check, free space for content, omitted entries and trailing bytes. `ls` uses the same columns as for IFS, without the offset; the size of a compressed file is its uncompressed size, followed by a `z` marker. `cat` and `extract` write decompressed content; `extract` skips symbolic links and devices with a message.
 
 Git Bash on Windows: MSYS turns arguments like `/etc/hosts` into a Windows path (`C:/Program Files/Git/etc/hosts`). Write entry paths without the leading slash: `etc/hosts`.
 
@@ -225,7 +237,7 @@ go test ./...
 ```
 
 The tests are self-contained: synthetic images are built in code (both byte orders, bare imagefs, uncompressed boot image, zlib, gzip, LZO, UCL); no network or external files are needed. Fuzz targets exist for the LZO and UCL decoders.
-EFS images are built synthetically too (units, extents, supersede chains, LZO and UCL inflator files); same-size replacement is checked byte by byte against the input.
+EFS images are built synthetically too (units, extents, supersede chains, LZO and UCL inflator files); edits are checked against an in-memory model with random operations, byte changes against the input, and the header ECC against real header vectors.
 
 The GUI module has its own `go.mod` (with a `replace` to the repository root); test it from `cmd/ifsmanager`:
 
@@ -242,7 +254,7 @@ The project is inspired by [jtang613/qnx_dumpers](https://github.com/jtang613/qn
 
 ## Roadmap
 
-EFS: only same-size content replacement is implemented. Delete, growth, new files and recompression need new extent headers, and the header ECC field is not understood yet.
+EFS: adding files, renaming, reclaiming the space of deleted extents (unit compaction) and recompressing inflator files are not implemented.
 
 ## License
 

@@ -35,7 +35,15 @@ func textBlob(n int) []byte {
 }
 
 func buildFixture(t testing.TB, e Endian, align uint) *fixture {
+	return buildFixtureRoom(t, e, align, 0)
+}
+
+// buildFixtureRoom appends extra empty data units.
+func buildFixtureRoom(t testing.TB, e Endian, align uint, extra int) *fixture {
 	logi := []uint16{1, 2, 3, nullLogical, 5, 4, 6, 7, 8, 9, 0}
+	for i := 0; i < extra; i++ {
+		logi = append(logi, uint16(10+i))
+	}
 	b := newBuilder(t, e, 12, align, logi)
 	tool := pseudo(6000, 1)
 	lzoPlain := textBlob(5000)

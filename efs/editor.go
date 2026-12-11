@@ -13,13 +13,15 @@ var (
 	ErrSizeMismatch      = errors.New("efs: content size differs from stored size")
 	ErrCompressed        = errors.New("efs: compressed file cannot be replaced")
 	ErrUnsupportedLayout = errors.New("efs: unsupported extent layout")
+	ErrNoSpace           = errors.New("efs: not enough free space")
+	ErrDirNotEmpty       = errors.New("efs: directory not empty")
 )
 
-// Editor rewrites file content in place, sizes unchanged.
+// Editor edits a private copy of an image.
 //
-// Only the text bytes of a file's existing data extents change.
-// Extent headers, their ECC field, directory entries and unit
-// headers stay byte-identical, so the per-unit MD5 is not updated.
+// ReplaceSameSize changes only text bytes of existing extents.
+// Replace, Delete and DeleteTree also program extent headers;
+// see their docs. Unit headers and their MD5 are never touched.
 type Editor struct {
 	data  []byte
 	img   *Image

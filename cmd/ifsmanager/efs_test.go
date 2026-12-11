@@ -28,7 +28,7 @@ func openDemoEFS(t *testing.T) *Document {
 
 func TestEFSOpenAndModel(t *testing.T) {
 	d := openDemoEFS(t)
-	if !d.IsEFS() || !d.Editable() || !errors.Is(d.ReadOnly, ErrEFSReadOnly) {
+	if !d.IsEFS() || !d.Editable() || d.ReadOnly != nil || d.efsCheck != nil || d.efsBadECC != 0 || d.efsFree <= 0 {
 		t.Fatalf("формат %v, правка %v", d.Format, d.Editable())
 	}
 	if d.Mountpoint() != "/mnt/flash" || d.MultiImage() {
@@ -130,14 +130,17 @@ func newEFSApp(t *testing.T) (*App, *engine.Engine, string) {
 
 func TestEFSAppEditRules(t *testing.T) {
 	a, eng, src := newEFSApp(t)
-	if a.imgShown || !strings.Contains(a.infoLbl.Text(), "EFS") || !strings.Contains(a.infoLbl.Text(), T("st.sameSize")) {
-		t.Errorf("строка состояния: %q", a.infoLbl.Text())
+	info := a.infoLbl.Text()
+	for _, want := range []string{"EFS", Tf("st.efsFree", HumanSize(a.doc.efsFree)), T("st.eccOK"), T("st.checkOK")} {
+		if !strings.Contains(info, want) {
+			t.Errorf("строка состояния без %q: %q", want, info)
+		}
 	}
 	if a.cols[6].col.Header() != "Экстенты" || a.cols[7].col.Header() != "Первый" {
 		t.Errorf("заголовки: %q %q", a.cols[6].col.Header(), a.cols[7].col.Header())
 	}
 	for _, it := range a.tbItems {
-		want := !it.edit || it.icon == "replace"
+		want := it.icon != "save" && it.icon != "saveas"
 		if it.btn.IsEnabled() != want {
 			t.Errorf("кнопка %s: доступна=%v", it.icon, it.btn.IsEnabled())
 		}
@@ -148,104 +151,139 @@ func TestEFSAppEditRules(t *testing.T) {
 	if r == nil || r.node != n || !strings.HasSuffix(r.Type, T("row.compressed")) || r.Offset != "1" || r.Inode == "" {
 		t.Fatalf("строка: %+v", r)
 	}
-	for cmd, want := range map[string]string{"delete": "msg.efsRO", "save": "msg.noChanges", "saveas": "msg.noChanges"} {
+	for _, cmd := range []func(){a.cmdSave, a.cmdSaveAs} {
 		a.setMsg("")
-		map[string]func(){"delete": a.cmdDelete, "save": a.cmdSave, "saveas": a.cmdSaveAs}[cmd]()
+		cmd()
 		eng.CloseModal(nil)
-		if !strings.HasPrefix(T(want), a.msgLbl.Text()) || a.msgLbl.Text() == "" {
-			t.Errorf("%s не отклонён: %q", cmd, a.msgLbl.Text())
+		if a.msgLbl.Text() != T("msg.noChanges") {
+			t.Errorf("сохранение без правок: %q", a.msgLbl.Text())
 		}
 	}
-	// сжатый файл: отказ до библиотеки
+	// сжатый файл: предупреждение каждый раз
 	a.efsWarned = true
-	a.replaceWith(n, []byte(DemoEFSText()), "same.txt")
+	a.replaceWith(n, []byte("x"), "x")
 	eng.CloseModal(nil)
-	if a.doc.Dirty() || a.msgLbl.Text() != T("efs.compressed") {
-		t.Errorf("сжатый заменён: %q", a.msgLbl.Text())
-	}
-	if _, err := a.doc.ReplaceSameSize(n, []byte(DemoEFSText())); err == nil {
-		t.Error("библиотека заменила сжатый файл")
-	}
-	if err := a.doc.Delete(n); !errors.Is(err, ErrEFSReadOnly) {
-		t.Errorf("Delete: %v", err)
-	}
 	if a.doc.Dirty() {
-		t.Error("EFS изменён")
+		t.Error("сжатый заменён без подтверждения")
 	}
-	b, _ := os.ReadFile(src)
-	if !bytes.Equal(b, DemoEFS()) {
+	a.doReplaceEFS(n, []byte("plain\n"), "x")
+	x := a.doc.EFSEntry(a.doc.Tree.Find("etc/settings.conf").Entry)
+	if !a.doc.Dirty() || x == nil || x.Compressed || x.Size != 6 {
+		t.Errorf("сжатый после замены: %+v", x)
+	}
+	if b, _ := os.ReadFile(src); !bytes.Equal(b, DemoEFS()) {
 		t.Error("файл на диске изменён")
 	}
 }
 
-func TestEFSSizeMismatch(t *testing.T) {
-	a, eng, _ := newEFSApp(t)
-	a.efsWarned = true
-	motd := a.doc.Tree.Find("etc/motd")
-	tool := a.doc.Tree.Find("bin/tool")
-	cases := []struct {
-		n    *Node
-		data []byte
-	}{
-		{motd, []byte("коротко\n")},
-		{motd, bytes.Repeat([]byte("x"), motd.Entry.Size+1)},
-		{tool, demoBinary(tool.Entry.Size-10, 3)},
+// Удаление и замена на уровне документа.
+func TestEFSDocumentEdits(t *testing.T) {
+	d := openDemoEFS(t)
+	read := func(p string) string {
+		b, err := d.ReadFile(d.Tree.Find(p))
+		if err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		return string(b)
 	}
-	for i, c := range cases {
-		a.setMsg("")
-		a.replaceWith(c.n, c.data, "x")
-		eng.CloseModal(nil)
-		if a.doc.Dirty() || a.msgLbl.Text() != T("efs.sizeTitle") {
-			t.Errorf("случай %d: dirty=%v msg=%q", i, a.doc.Dirty(), a.msgLbl.Text())
+	check := func(what string) {
+		t.Helper()
+		if d.efsCheck != nil || d.efsBadECC != 0 {
+			t.Fatalf("%s: проверка %v, ECC %d", what, d.efsCheck, d.efsBadECC)
 		}
 	}
-	b, _ := a.doc.ReadFile(motd)
-	if !strings.HasPrefix(string(b), "Демо-образ") {
-		t.Error("содержимое motd изменилось")
+	for _, c := range []struct {
+		name string
+		data string
+	}{
+		{"меньше", "коротко\n"},
+		{"больше", strings.Repeat("длинная строка\n", 200)},
+		{"тот же", strings.Repeat("y", len(strings.Repeat("длинная строка\n", 200)))},
+	} {
+		free := d.efsFree
+		info, err := d.ReplaceEFS(d.Tree.Find("etc/motd"), []byte(c.data))
+		if err != nil || read("etc/motd") != c.data || info.NewSize != len(c.data) {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if c.name == "тот же" && !info.InPlace || c.name == "больше" && (info.NewExtents == 0 || d.efsFree >= free) {
+			t.Errorf("%s: %+v, свободно %d → %d", c.name, info, free, d.efsFree)
+		}
+		check(c.name)
+	}
+	if err := d.Delete(d.Tree.Find("etc/hosts")); err != nil || d.Tree.Find("etc/hosts") != nil {
+		t.Fatalf("удаление файла: %v", err)
+	}
+	if err := d.Delete(d.Tree.Find("tmp")); err != nil || d.Tree.Find("tmp") != nil {
+		t.Fatalf("удаление пустого каталога: %v", err)
+	}
+	if err := d.Delete(d.Tree.Find("bin")); !errors.Is(err, efs.ErrDirNotEmpty) {
+		t.Errorf("непустой каталог: %v", err)
+	}
+	if n, err := d.DeleteTree(d.Tree.Find("bin")); err != nil || n != 3 || d.Tree.Find("bin/tool") != nil {
+		t.Fatalf("удаление дерева: %d %v", n, err)
+	}
+	check("удаления")
+	if !d.Dirty() || read("lib/libdemo.so.1") != string(demoBinary(1200, 6)) {
+		t.Error("соседний файл повреждён")
 	}
 }
 
-func TestPadWithSpaces(t *testing.T) {
-	orig := []byte("строка один\nстрока два\n")
-	got, ok := PadWithSpaces(orig, []byte("новое\n"), len(orig))
-	if !ok || len(got) != len(orig) || !strings.HasPrefix(string(got), "новое ") || got[len(got)-1] != '\n' {
-		t.Errorf("с переводом строки: %q %v", got, ok)
+// Нехватка места: отказ до библиотеки, документ не тронут.
+func TestEFSNoSpace(t *testing.T) {
+	a, eng, _ := newEFSApp(t)
+	a.efsWarned = true
+	n := a.doc.Tree.Find("bin/tool")
+	before := a.doc.eed.Bytes()
+	a.replaceWith(n, demoBinary(n.Entry.Size+a.doc.efsFree+1, 2), "big")
+	eng.CloseModal(nil)
+	if a.doc.Dirty() || a.msgLbl.Text() != T("efs.noSpaceTitle") || !bytes.Equal(a.doc.eed.Bytes(), before) {
+		t.Errorf("нехватка места: dirty=%v msg=%q", a.doc.Dirty(), a.msgLbl.Text())
 	}
-	if strings.Count(string(got), "\n") != 1 {
-		t.Errorf("лишний перевод строки: %q", got)
-	}
-	noNL := []byte("abc def")
-	got, ok = PadWithSpaces(noNL, []byte("ab"), len(noNL))
-	if !ok || string(got) != "ab     " {
-		t.Errorf("без перевода строки: %q", got)
-	}
-	got, ok = PadWithSpaces(orig, []byte("без перевода"), len(orig))
-	if !ok || len(got) != len(orig) || got[len(got)-1] != '\n' {
-		t.Errorf("добавление перевода строки: %q", got)
-	}
-	if _, ok := PadWithSpaces(orig, bytes.Repeat([]byte("y"), len(orig)+1), len(orig)); ok {
-		t.Error("длинный файл дополнен")
-	}
-	if _, ok := PadWithSpaces(orig, orig, len(orig)); ok {
-		t.Error("равный размер дополнен")
-	}
-	bin := demoBinary(100, 1)
-	if _, ok := PadWithSpaces(bin, []byte("ab"), len(bin)); ok {
-		t.Error("двоичный файл дополнен")
+	// и ошибка библиотеки, минуя предпроверку
+	if _, err := a.doc.ReplaceEFS(n, demoBinary(n.Entry.Size+a.doc.efsFree+1, 2)); !errors.Is(err, efs.ErrNoSpace) || a.doc.Dirty() {
+		t.Errorf("библиотека: %v", err)
 	}
 }
 
-func TestEFSReplaceSaveReopen(t *testing.T) {
+// Битый ECC: только чтение, просмотр работает.
+func TestEFSBadECCReadOnly(t *testing.T) {
+	data := DemoEFS()
+	data[1<<efsPow2-efs.HeadSize+12] ^= 0xff
+	d, err := OpenDocument("", "bad.efs", data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Editable() || d.ReadOnly == nil || d.efsBadECC == 0 {
+		t.Fatalf("правка: %v, ECC %d", d.Editable(), d.efsBadECC)
+	}
+	if b, err := d.ReadFile(d.Tree.Find("etc/motd")); err != nil || len(b) == 0 {
+		t.Errorf("просмотр: %v", err)
+	}
+	if err := d.Delete(d.Tree.Find("etc/motd")); err == nil {
+		t.Error("удаление в образе только для чтения")
+	}
+	SetLang(LangRU)
+	eng := engine.New(winW, winH, 30)
+	a := NewApp(eng, winW, winH, quiet)
+	eng.SetRoot(a.root)
+	a.setDoc(d, "etc", "etc/motd")
+	if !strings.Contains(a.infoLbl.Text(), T("st.readOnly")) || !strings.Contains(a.infoLbl.Text(), Tf("st.eccBad", d.efsBadECC)) {
+		t.Errorf("строка состояния: %q", a.infoLbl.Text())
+	}
+	a.cmdDelete()
+	eng.CloseModal(nil)
+	if a.msgLbl.Text() != T("msg.efsLocked") || a.doc.Dirty() {
+		t.Errorf("удаление: %q", a.msgLbl.Text())
+	}
+}
+
+func TestEFSEditSaveReopen(t *testing.T) {
 	a, eng, src := newEFSApp(t)
 	orig := openDemoEFS(t)
 	n := a.doc.Tree.Find("etc/motd")
 	a.showDir(n.Parent, n.Path)
-	old, _ := a.doc.ReadFile(n)
-	repl, ok := PadWithSpaces(old, []byte("Новый текст\n"), len(old))
-	if !ok {
-		t.Fatal("PadWithSpaces")
-	}
-	// первая замена ждёт подтверждения
+	repl := []byte(strings.Repeat("Новый, более длинный текст motd.\n", 40))
+	// первая правка ждёт подтверждения
 	a.replaceWith(n, repl, "new.txt")
 	eng.CloseModal(nil)
 	if a.doc.Dirty() {
@@ -254,59 +292,56 @@ func TestEFSReplaceSaveReopen(t *testing.T) {
 	a.efsWarned = true
 	a.replaceWith(n, repl, "new.txt")
 	eng.CloseModal(nil)
-	if !a.doc.Dirty() {
+	if !a.doc.Dirty() || !strings.Contains(a.msgLbl.Text(), "→") {
 		t.Fatalf("замена не прошла: %q", a.msgLbl.Text())
 	}
-	if !strings.HasSuffix(a.root.Title, "*") || !strings.Contains(a.infoLbl.Text(), T("st.modified")) || !strings.Contains(a.msgLbl.Text(), "заменён") {
-		t.Errorf("после замены: %q | %q | %q", a.root.Title, a.infoLbl.Text(), a.msgLbl.Text())
+	if !strings.HasSuffix(a.root.Title, "*") || !strings.Contains(a.infoLbl.Text(), T("st.modified")) {
+		t.Errorf("после замены: %q | %q", a.root.Title, a.infoLbl.Text())
 	}
-	if !a.allowed("save") {
-		t.Error("сохранение недоступно после замены")
+	a.doDelete(a.doc.Tree.Find("etc/hosts"), false)
+	if a.msgLbl.Text() != Tf("msg.deleted", 1, "/etc/hosts") {
+		t.Errorf("сообщение удаления: %q", a.msgLbl.Text())
 	}
-	if got, _ := a.doc.ReadFile(a.doc.Tree.Find("etc/motd")); !bytes.Equal(got, repl) {
-		t.Error("в документе старое содержимое")
-	}
+	a.doDelete(a.doc.Tree.Find("bin"), true)
 	a.save(a.doc.Path, nil)
-	if a.doc.Dirty() || strings.HasSuffix(a.root.Title, "*") || !a.isEFS() {
-		t.Fatalf("после сохранения: %q", a.root.Title)
+	if a.doc.Dirty() || strings.HasSuffix(a.root.Title, "*") || !a.isEFS() || !a.doc.Editable() || a.doc.efsCheck != nil {
+		t.Fatalf("после сохранения: %q, проверка %v", a.root.Title, a.doc.efsCheck)
 	}
 	bak, err := os.ReadFile(BackupPath(src))
 	if err != nil || !bytes.Equal(bak, DemoEFS()) {
 		t.Fatalf("резервная копия: %v", err)
 	}
 	data, _ := os.ReadFile(src)
-	if len(data) != len(DemoEFS()) {
-		t.Errorf("размер образа %d", len(data))
-	}
 	re, err := OpenDocument(src, "r", data, 0)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || re.efsCheck != nil || !re.Editable() {
+		t.Fatalf("повторное открытие: %v %v", err, re.efsCheck)
 	}
 	for i := range orig.Entries() {
 		e := &orig.Entries()[i]
-		if e.Kind != qnxifs.KindFile {
+		got := re.Tree.Find(e.Path)
+		gone := e.Path == "etc/hosts" || strings.HasPrefix(e.Path, "bin")
+		if gone != (got == nil) {
+			t.Errorf("%s: есть=%v", e.Path, got != nil)
+		}
+		if gone || e.Kind != qnxifs.KindFile {
 			continue
 		}
-		got, err := re.ReadFile(re.Tree.Find(e.Path))
+		b, err := re.ReadFile(got)
 		want, _ := orig.ReadEntry(e)
 		if e.Path == "etc/motd" {
 			want = repl
 		}
-		if err != nil || !bytes.Equal(got, want) {
+		if err != nil || !bytes.Equal(b, want) {
 			t.Errorf("%s: %v", e.Path, err)
 		}
 	}
 	// вторая правка: .bak не перезаписывается
-	hosts := a.doc.Tree.Find("etc/hosts")
-	h, _ := a.doc.ReadFile(hosts)
-	a.replaceWith(hosts, bytes.ToUpper(h), "upper")
-	eng.CloseModal(nil)
+	a.doDelete(a.doc.Tree.Find("tmp"), false)
 	a.save(a.doc.Path, nil)
 	if bak2, _ := os.ReadFile(BackupPath(src)); !bytes.Equal(bak2, DemoEFS()) {
 		t.Error(".bak перезаписан")
 	}
 }
-
 func TestLastDirsAndRecent(t *testing.T) {
 	root := t.TempDir()
 	d1, d2, d3 := filepath.Join(root, "img"), filepath.Join(root, "out"), filepath.Join(root, "src")
