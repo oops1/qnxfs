@@ -91,6 +91,31 @@ func (d *Document) MoveEntry(n *Node, newPath string) (info opInfo, err error) {
 	return info, err
 }
 
+// MoveEntryEx — перенос IFS с правкой ссылок сценариев.
+func (d *Document) MoveEntryEx(n *Node, newPath string, o qnxifs.RenameOptions) (info opInfo, refs []qnxifs.PathRef, err error) {
+	if d.IsEFS() {
+		info, err = d.MoveEntry(n, newPath)
+		return info, nil, err
+	}
+	ops, err := d.ops()
+	if err != nil {
+		return info, nil, err
+	}
+	p, err := d.entryPath(n)
+	if err != nil || strings.Trim(newPath, "/") == strings.Trim(p, "/") {
+		return info, nil, err
+	}
+	err = ops.atomic(func() error {
+		refs, err = d.ed.MoveEx(p, newPath, o)
+		return err
+	})
+	if err != nil {
+		return info, nil, err
+	}
+	ops.done()
+	return info, refs, nil
+}
+
 // recovered turns a panic into an error.
 func recovered(err *error) {
 	if r := recover(); r != nil {

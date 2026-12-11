@@ -82,15 +82,19 @@ type App struct {
 	movePick  *movePick // open move dialog, for tests
 	markDlg   *markForm // open mark dialog, for tests
 
-	elfPick       *elfPick  // open ELF selector, for tests
-	elfLast       []ELFItem // last ELF reports
-	ifsMoveWarned bool      // IFS: path note shown
-	moveChecked   bool      // IFS move confirmed, run it
-	propRows      []any     // last properties shown, for tests
-	sortKey       string
-	sortDesc      bool
-	busy          bool
-	async         bool // фоновые операции через горутины
+	elfPick     *elfPick         // open ELF selector, for tests
+	elfLast     []ELFItem        // last ELF reports
+	refPick     *refPick         // open refs dialog, for tests
+	scriptDlg   *scriptView      // open script viewer, for tests
+	viewDecoded *widget.CheckBox // file viewer toggle, for tests
+	refsLast    []qnxifs.PathRef
+	moveOpts    qnxifs.RenameOptions // for the confirmed move
+	moveChecked bool                 // IFS move confirmed, run it
+	propRows    []any                // last properties shown, for tests
+	sortKey     string
+	sortDesc    bool
+	busy        bool
+	async       bool // фоновые операции через горутины
 
 	menu       *widget.MenuBar
 	tb         *widget.ToolBar
@@ -1366,13 +1370,14 @@ func (a *App) deleteNode(n *Node) {
 			a.doDelete(n, tree)
 		})
 	}
+	warn := a.deleteRefsText(n)
 	switch cnt := n.CountDescendants(); {
 	case !n.IsDir():
-		ask(T("del.title"), Tf("del.file", name), false)
+		ask(T("del.title"), Tf("del.file", name)+warn, false)
 	case cnt == 0:
-		ask(T("del.title"), Tf("del.emptyDir", name), false)
+		ask(T("del.title"), Tf("del.emptyDir", name)+warn, false)
 	default:
-		ask(T("del.treeTitle"), Tf("del.tree", name, cnt), true)
+		ask(T("del.treeTitle"), Tf("del.tree", name, cnt)+warn, true)
 	}
 }
 

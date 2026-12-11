@@ -123,7 +123,24 @@ func (a *App) viewNode(n *Node) {
 	if cw, ch := a.eng.CanvasSize(); cw < w+40 || ch < h+40 {
 		w, h = min(w, cw-40), min(h, ch-40)
 	}
-	dlg, primary := a.dialogFrame(Tf("view.title", n.Name), header, tb, w, h)
+	var content widget.Widget = tb
+	if s, _, err := a.doc.BootScript(); err == nil && a.doc.isScriptEntry(n.Entry) {
+		cb := widget.NewCheckBox(T("view.decoded"))
+		decoded := s.String()
+		cb.OnChange = func(on bool) {
+			if on {
+				tb.SetText(decoded)
+			} else {
+				tb.SetText(body)
+			}
+		}
+		dock := widget.NewDockPanel()
+		dock.AddChild(dockInset(cb, widget.DockTop, w, 34, 0, 0, 0, 4))
+		dock.AddChild(tb)
+		content = dock
+		a.viewDecoded = cb
+	}
+	dlg, primary := a.dialogFrame(Tf("view.title", n.Name), header, content, w, h)
 	a.showDialog(dlg, primary)
 	a.eng.SetFocus(tb)
 }

@@ -317,9 +317,28 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 			{"8k-ifs-moved.png", func() error {
 				closeModal()
 				if n := a.doc.Tree.Find("etc/banner"); n != nil {
-					a.ifsMoveWarned, a.moveChecked = true, true
+					a.moveChecked = true
 					a.doMove(n, "bin/banner", true)
 					a.moveChecked = false
+				}
+				return nil
+			}},
+			{"8l-ifs-refs.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("proc/boot/devc-con"); n != nil {
+					a.showDir(n.Parent, n.Path)
+					a.doMove(n, "proc/boot/devc-con2", false)
+				}
+				return nil
+			}},
+			{"8l2-ifs-script.png", func() error {
+				closeModal()
+				a.refPick = nil
+				a.cmdBootScript()
+				if v := a.scriptDlg; v != nil {
+					v.find.SetText("/dev/con1")
+					v.f.set("/dev/con1")
+					v.f.next()
 				}
 				return nil
 			}},
@@ -530,7 +549,7 @@ func firstFile(root *Node, text bool, a *App) *Node {
 			return
 		}
 		data, err := a.doc.ReadFile(n)
-		if err == nil && IsText(data) == text {
+		if err == nil && IsText(data) == text && !bytes.HasPrefix(data, []byte("#!")) {
 			found = n
 		}
 	})

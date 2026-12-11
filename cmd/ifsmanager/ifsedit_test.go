@@ -247,13 +247,12 @@ func TestIFSAppEdits(t *testing.T) {
 	if !a.allowed("add") || !a.allowed("move") || !a.tree.Tree.CanUserDragNodes || strings.Contains(a.addLabel("cmd.addFolder"), "(") {
 		t.Fatal("правка IFS недоступна")
 	}
-	// сценарий упоминает proc/boot
-	lines, total := a.doc.ScriptMentions("proc/boot")
-	if total == 0 || !strings.Contains(lines[0], "/proc/boot") {
-		t.Fatalf("сценарий: %v %d", lines, total)
+	// сценарий ссылается на proc/boot
+	if refs := a.doc.PathRefs(a.doc.Tree.Find("proc/boot")); len(refs) == 0 {
+		t.Fatal("нет ссылок сценария")
 	}
-	if _, n := a.doc.ScriptMentions("etc/motd"); n != 0 {
-		t.Error("ложное упоминание")
+	if refs := a.doc.PathRefs(a.doc.Tree.Find("etc/motd")); len(refs) != 0 {
+		t.Errorf("ложные ссылки %v", refs)
 	}
 	a.showDir(a.doc.Tree.Find("proc/boot"), "")
 	a.doMove(a.doc.Tree.Find("proc"), "sys", true)
@@ -267,7 +266,7 @@ func TestIFSAppEdits(t *testing.T) {
 	if a.cur == nil || a.cur.Path != "sys/boot" || a.doc.Tree.Find("sys/boot/.script") == nil {
 		t.Fatalf("текущий каталог %v", a.cur)
 	}
-	if want := Tf("msg.moved", "/proc", "/sys"); a.msgLbl.Text() != want {
+	if want := Tf("msg.moved", "/proc", "/sys"); !strings.HasPrefix(a.msgLbl.Text(), want) {
 		t.Errorf("сообщение %q", a.msgLbl.Text())
 	}
 	// добавление с диска, ELF — с выбором режима
@@ -279,7 +278,7 @@ func TestIFSAppEdits(t *testing.T) {
 	if err != nil || !hasELF(items) {
 		t.Fatal(err)
 	}
-	a.ifsMoveWarned = true
+	eng.CloseModal(nil)
 	a.confirmAdd(a.doc.Tree.Find("etc"), items, AddOptions{}, 0)
 	if a.elfPick == nil {
 		t.Fatal("нет выбора режима ELF")

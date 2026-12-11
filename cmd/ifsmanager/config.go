@@ -21,7 +21,9 @@ type Config struct {
 	LastAddDir     string   `json:"lastAddDir,omitempty"`
 	Recent         []string `json:"recent,omitempty"`
 
-	ELFMode string `json:"elfMode,omitempty"` // raw, process, auto
+	ELFMode         string `json:"elfMode,omitempty"`         // raw, process, auto
+	UpdateScript    *bool  `json:"updateScript,omitempty"`    // nil: on when exact refs
+	UpdateTextFiles *bool  `json:"updateTextFiles,omitempty"` // nil: off
 }
 
 // ConfigDir — каталог настроек приложения.

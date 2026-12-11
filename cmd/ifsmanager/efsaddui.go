@@ -310,8 +310,12 @@ const askWidth = 560
 
 // askButtons — диалог с подписанными кнопками; extras — сверху вниз.
 func (a *App) askButtons(title, msg string, extras []widget.Widget, labels []string, onPick func(i int)) *widget.Dialog {
+	return a.askButtonsW(askWidth, title, msg, extras, labels, onPick)
+}
+
+// askButtonsW — то же с шириной w.
+func (a *App) askButtonsW(w int, title, msg string, extras []widget.Widget, labels []string, onPick func(i int)) *widget.Dialog {
 	lines := strings.Split(msg, "\n")
-	w := askWidth
 	h := 120 + 22*len(lines)
 	for _, x := range extras {
 		h += x.Bounds().Dy()
