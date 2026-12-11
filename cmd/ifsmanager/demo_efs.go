@@ -218,6 +218,8 @@ func (b *efsBuilder) bytes() []byte {
 			le.PutUint16(hb[26:], next.Index)
 			le.PutUint16(hb[28:], supr.Logical)
 			le.PutUint16(hb[30:], supr.Index)
+			ecc := efs.HeaderECC(hb)
+			copy(hb[12:15], ecc[:])
 		}
 		out = append(out, u.buf...)
 	}

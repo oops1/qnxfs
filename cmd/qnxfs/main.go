@@ -29,8 +29,9 @@ filesystems are detected by content, anything else is read as IFS).
 -image N selects the N-th bootable image of an IFS file (default 1);
 an EFS file holds one filesystem, so N must be 1.
 -raw (cat, EFS only) writes stored bytes instead of decompressed content.
-On EFS images replace only overwrites a file with a FILE of exactly
-the stored size (compressed files are refused); rm is not supported.
+EFS edits keep the file length: replace refills the file's extents
+and appends new ones in free unit space (compressed files are stored
+uncompressed); rm marks extents deleted. Space is not reclaimed.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -530,18 +531,7 @@ type editSession struct {
 	l *loaded
 }
 
-func openForEdit(image string, sel *imageFlag) (*editSession, error) {
-	l, err := load(image, sel)
-	if err != nil {
-		return nil, err
-	}
-	return newEditSession(l)
-}
-
 func newEditSession(l *loaded) (*editSession, error) {
-	if l.efs != nil {
-		return nil, errEFSReadOnly
-	}
 	ed, err := qnxifs.NewEditor(l.img)
 	if err != nil {
 		return nil, err
@@ -587,7 +577,14 @@ func cmdRm(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return usageError("expected IMAGE PATH...")
 	}
 	image := fs.Arg(0)
-	ed, err := openForEdit(image, sel)
+	l, err := load(image, sel)
+	if err != nil {
+		return err
+	}
+	if l.efs != nil {
+		return rmEFS(l, image, fs.Args()[1:], recursive, &o, stdout)
+	}
+	ed, err := newEditSession(l)
 	if err != nil {
 		return err
 	}

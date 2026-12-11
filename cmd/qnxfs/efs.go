@@ -12,9 +12,33 @@ import (
 	qnxifs "github.com/oops1/qnxfs/ifs"
 )
 
-var errEFSReadOnly = errors.New("EFS images support only same-size replace; rm is not available")
+// openEFSEditor opens an editor over a loaded EFS file.
+func openEFSEditor(l *loaded) (*efs.Editor, error) {
+	ed, err := efs.OpenEditor(l.data)
+	if err != nil {
+		return nil, fmt.Errorf("EFS: %w", err)
+	}
+	if err := ed.Image().Check(); err != nil {
+		return nil, fmt.Errorf("EFS image cannot be edited: %w", err)
+	}
+	return ed, nil
+}
 
-// replaceEFS overwrites a file's content, size unchanged.
+// saveEFS re-checks the result and writes it.
+func saveEFS(ed *efs.Editor, image string, o *outputFlags, stdout io.Writer) error {
+	data := ed.Bytes()
+	img, err := efs.Parse(data)
+	if err == nil {
+		err = img.Check()
+	}
+	if err != nil {
+		return fmt.Errorf("result fails verification: %w; nothing written", err)
+	}
+	fmt.Fprintf(stdout, "free space for file content: %d bytes\n", ed.Free())
+	return o.save(image, data, stdout)
+}
+
+// replaceEFS stores new content for an EFS file.
 func replaceEFS(l *loaded, image, path string, content []byte, o *outputFlags, stdout io.Writer) error {
 	e, err := findEFS(l.efs, path)
 	if err != nil {
@@ -23,31 +47,69 @@ func replaceEFS(l *loaded, image, path string, content []byte, o *outputFlags, s
 	if e.Kind != efs.KindFile {
 		return fmt.Errorf("%s: not a regular file (%s)", path, e.Kind)
 	}
-	if e.Compressed {
-		return fmt.Errorf("%s is stored compressed (%d bytes, %d uncompressed); EFS replace cannot recompress it, nothing written",
-			path, e.Size, e.UncompressedSize)
-	}
-	if len(content) != e.Size {
-		return fmt.Errorf("%s: stored size is %d bytes, new content has %d; only same-size replacement is supported for EFS images, nothing written",
-			path, e.Size, len(content))
-	}
-	ed, err := efs.OpenEditor(l.data)
+	ed, err := openEFSEditor(l)
 	if err != nil {
-		return fmt.Errorf("EFS: %w", err)
+		return err
 	}
-	if err := ed.ReplaceSameSize(path, content); err != nil {
+	info, err := ed.Replace(path, content)
+	if errors.Is(err, efs.ErrNoSpace) {
+		return fmt.Errorf("%w; space of deleted files is not reclaimed; nothing written", err)
+	}
+	if err != nil {
 		return fmt.Errorf("%w; nothing written", err)
 	}
+	if info.InPlace {
+		fmt.Fprintf(stdout, "replaced /%s in place (%d bytes, %d extents: %s)\n", e.Path, e.Size, len(e.Extents), ptrList(e.Extents))
+	} else {
+		note := ""
+		if e.Compressed {
+			note = ", stored uncompressed"
+		}
+		fmt.Fprintf(stdout, "replaced /%s: %d -> %d bytes, %d new extents, %d extents freed, units %v%s\n",
+			e.Path, info.OldSize, info.NewSize, info.NewExtents, info.FreedExtents, info.UnitsTouched, note)
+	}
+	return saveEFS(ed, image, o, stdout)
+}
+
+func ptrList(ex []efs.ExtentRef) string {
 	var ptrs []string
-	for i, x := range e.Extents {
+	for i, x := range ex {
 		if i == 8 {
-			ptrs = append(ptrs, fmt.Sprintf("... +%d", len(e.Extents)-i))
+			ptrs = append(ptrs, fmt.Sprintf("... +%d", len(ex)-i))
 			break
 		}
 		ptrs = append(ptrs, x.Ptr.String())
 	}
-	fmt.Fprintf(stdout, "replaced /%s in place (%d bytes, %d extents: %s)\n", e.Path, e.Size, len(e.Extents), strings.Join(ptrs, " "))
-	return o.save(image, ed.Bytes(), stdout)
+	return strings.Join(ptrs, " ")
+}
+
+// rmEFS marks entries deleted.
+func rmEFS(l *loaded, image string, paths []string, recursive bool, o *outputFlags, stdout io.Writer) error {
+	ed, err := openEFSEditor(l)
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		if _, err := findEFS(ed.Image(), p); err != nil {
+			return err
+		}
+		if recursive {
+			n, err := ed.DeleteTree(p)
+			if err != nil {
+				return fmt.Errorf("%w; nothing written", err)
+			}
+			fmt.Fprintf(stdout, "removed %s (%d entries)\n", p, n)
+			continue
+		}
+		if err := ed.Delete(p); err != nil {
+			if errors.Is(err, efs.ErrDirNotEmpty) {
+				return fmt.Errorf("%w (use -r); nothing written", err)
+			}
+			return fmt.Errorf("%w; nothing written", err)
+		}
+		fmt.Fprintf(stdout, "removed %s\n", p)
+	}
+	return saveEFS(ed, image, o, stdout)
 }
 
 func infoEFS(w io.Writer, img *efs.Image) {
@@ -76,6 +138,17 @@ func infoEFS(w io.Writer, img *efs.Image) {
 		st.Extents, st.LiveExtents, st.SysExtents, st.DeletedExtents, st.SupersededExtents, st.BadExtents, st.OrphanExtents)
 	fmt.Fprintf(w, "space:            used %d, free %d, reclaimable %d, erased %d\n",
 		st.UsedBytes, st.FreeBytes, st.ReclaimableBytes, st.ErasedBytes)
+	nh := 0
+	for i := range img.Units {
+		nh += len(img.Units[i].Heads)
+	}
+	fmt.Fprintf(w, "header ECC:       %d headers, %d bad\n", nh, img.VerifyECC())
+	check := "ok"
+	if err := img.Check(); err != nil {
+		check = err.Error()
+	}
+	fmt.Fprintf(w, "consistency:      %s\n", check)
+	fmt.Fprintf(w, "free for content: %d bytes\n", img.Free())
 	fmt.Fprintf(w, "omitted dirents:  %d\n", len(img.Omitted))
 	for i, o := range img.Omitted {
 		if i == 10 {

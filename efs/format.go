@@ -124,6 +124,7 @@ type Head struct {
 	Next       ExtPtr
 	Super      ExtPtr
 	Valid      bool // text lies inside the unit
+	ECCValid   bool // stored ECC matches HeaderECC
 }
 
 // Flags returns the merged status bits; cleared bits win.
@@ -207,6 +208,7 @@ func (img *Image) parseHeads(u *Unit, d []byte) {
 			break
 		}
 		copy(h.ECC[:], b[12:15])
+		h.ECCValid = HeaderECC(b) == h.ECC
 		h.RawOffset = uint32(b[19])<<16 | uint32(o.Uint16(b[20:]))
 		h.TextSize = int(o.Uint16(b[22:]))
 		h.Next = ExtPtr{o.Uint16(b[24:]), o.Uint16(b[26:])}

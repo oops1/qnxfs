@@ -98,8 +98,6 @@ func (b *builder) fits(u *bunit, n int) bool {
 	return off+n <= len(u.buf)-(len(u.heads)+1)*HeadSize
 }
 
-func alignUp(n, a int) int { return (n + a - 1) &^ (a - 1) }
-
 func (b *builder) place(u *bunit, typ ExtType, text []byte) int {
 	if !b.fits(u, len(text)) {
 		b.t.Fatalf("text of %d bytes does not fit", len(text))
@@ -262,6 +260,8 @@ func (b *builder) bytes() []byte {
 			o.PutUint16(hb[26:], next.Index)
 			o.PutUint16(hb[28:], supr.Logical)
 			o.PutUint16(hb[30:], supr.Index)
+			ecc := HeaderECC(hb)
+			copy(hb[12:15], ecc[:])
 		}
 		out = append(out, u.buf...)
 	}

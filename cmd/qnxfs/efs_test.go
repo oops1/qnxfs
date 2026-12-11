@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/oops1/qnxfs/efs"
 	"github.com/oops1/qnxfs/lzo"
 )
 
@@ -71,6 +72,8 @@ func (u *tUnitBuf) flush() []byte {
 		le.PutUint16(hb[26:], next[1])
 		le.PutUint16(hb[28:], 0xffff)
 		le.PutUint16(hb[30:], 0xffff)
+		ecc := efs.HeaderECC(hb)
+		copy(hb[12:15], ecc[:])
 	}
 	return u.buf
 }
@@ -284,24 +287,22 @@ func TestEFSExtract(t *testing.T) {
 func TestEFSRefusals(t *testing.T) {
 	dir, image := efsFile(t)
 	orig := mustRead(t, image)
-	short := filepath.Join(dir, "short.bin")
-	os.WriteFile(short, []byte("x"), 0o644)
-	same := filepath.Join(dir, "same.bin")
-	os.WriteFile(same, []byte("key=VALUE\n"), 0o644)
+	small := filepath.Join(dir, "small.bin")
+	os.WriteFile(small, []byte("x"), 0o644)
+	huge := filepath.Join(dir, "huge.bin")
+	os.WriteFile(huge, bytes.Repeat([]byte("h"), 8000), 0o644)
 	out := filepath.Join(dir, "out.efs")
 	for _, c := range []struct {
 		args []string
 		want []string
 	}{
-		{[]string{"rm", image, "readme"}, []string{"rm is not available"}},
-		{[]string{"rm", "-r", "-o", out, image, "etc"}, []string{"rm is not available"}},
-		{[]string{"replace", image, "etc/conf", short}, []string{"stored size is 10 bytes, new content has 1", "only same-size"}},
-		{[]string{"replace", "-o", out, image, "etc/conf", short}, []string{"only same-size"}},
-		{[]string{"replace", image, "etc/zip.txt", same}, []string{"stored compressed", "cannot recompress"}},
-		{[]string{"replace", image, "etc", same}, []string{"not a regular file (dir)"}},
-		{[]string{"replace", image, "etc/link", same}, []string{"not a regular file (symlink)"}},
-		{[]string{"replace", image, "tty0", same}, []string{"not a regular file (char)"}},
-		{[]string{"replace", image, "nope", same}, []string{"not found"}},
+		{[]string{"rm", image, "etc"}, []string{"directory not empty", "(use -r)", "nothing written"}},
+		{[]string{"rm", "-o", out, image, "nope"}, []string{"not found"}},
+		{[]string{"replace", image, "etc/conf", huge}, []string{"not enough free space", "available", "nothing written"}},
+		{[]string{"replace", "-o", out, image, "etc", small}, []string{"not a regular file (dir)"}},
+		{[]string{"replace", image, "etc/link", small}, []string{"not a regular file (symlink)"}},
+		{[]string{"replace", image, "tty0", small}, []string{"not a regular file (char)"}},
+		{[]string{"replace", image, "nope", small}, []string{"not found"}},
 	} {
 		_, errs, code := runCLI(t, c.args...)
 		for _, w := range c.want {
@@ -315,7 +316,7 @@ func TestEFSRefusals(t *testing.T) {
 	}
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if n := e.Name(); n != "test.efs" && n != "short.bin" && n != "same.bin" {
+		if n := e.Name(); n != "test.efs" && n != "small.bin" && n != "huge.bin" {
 			t.Fatalf("unexpected file %s", n)
 		}
 	}
@@ -336,42 +337,70 @@ func TestEFSReplace(t *testing.T) {
 		t.Fatal("source modified with -o")
 	}
 	got := mustRead(t, out)
-	if len(got) != len(orig) {
-		t.Fatal("size changed")
-	}
 	diff := 0
 	for i := range got {
 		if got[i] != orig[i] {
 			diff++
 		}
 	}
-	if diff == 0 || diff > 10 {
+	if len(got) != len(orig) || diff == 0 || diff > 10 {
 		t.Fatalf("%d bytes differ", diff)
 	}
 	if s, _, _ := runCLI(t, "cat", out, "etc/conf"); s != "key=VALUE\n" {
 		t.Fatalf("cat %q", s)
 	}
-	if s, _, _ := runCLI(t, "cat", out, "etc/zip.txt"); s != string(tPlain) {
-		t.Fatal("other file changed")
-	}
 
-	// In place with backup, then without.
-	if _, errs, code := runCLI(t, "replace", image, "etc/conf", local); code != 0 {
-		t.Fatalf("in place: %s", errs)
+	// Other sizes, in place with backup, then without.
+	long := strings.Repeat("a longer line\n", 30)
+	os.WriteFile(local, []byte(long), 0o644)
+	stdout, errs, code = runCLI(t, "replace", image, "etc/conf", local)
+	if code != 0 || !strings.Contains(stdout, "replaced /etc/conf: 10 -> 420 bytes, 1 new extents") ||
+		!strings.Contains(stdout, "free space for file content:") {
+		t.Fatalf("grow: %d %s %s", code, stdout, errs)
 	}
-	if !bytes.Equal(mustRead(t, image+".bak"), orig) || !bytes.Equal(mustRead(t, image), got) {
-		t.Fatal("in-place result or backup")
+	if !bytes.Equal(mustRead(t, image+".bak"), orig) {
+		t.Fatal("backup")
 	}
-	os.WriteFile(local, []byte("read ME\n"), 0o644)
+	os.WriteFile(local, []byte("rd\n"), 0o644)
 	os.Remove(image + ".bak")
 	if _, errs, code := runCLI(t, "replace", "-no-backup", image, "readme", local); code != 0 {
-		t.Fatalf("no-backup: %s", errs)
+		t.Fatalf("shrink: %s", errs)
 	}
 	if _, err := os.Stat(image + ".bak"); err == nil {
 		t.Fatal("backup written")
 	}
-	if s, _, _ := runCLI(t, "cat", image, "readme"); s != "read ME\n" {
-		t.Fatalf("readme %q", s)
+	stdout, errs, code = runCLI(t, "replace", "-no-backup", image, "etc/zip.txt", local)
+	if code != 0 || !strings.Contains(stdout, "stored uncompressed") {
+		t.Fatalf("compressed: %d %s %s", code, stdout, errs)
+	}
+	for p, want := range map[string]string{"etc/conf": long, "readme": "rd\n", "etc/zip.txt": "rd\n"} {
+		if s, _, _ := runCLI(t, "cat", image, p); s != want {
+			t.Fatalf("%s: %q", p, s)
+		}
+	}
+	info, _, _ := runCLI(t, "info", image)
+	if !strings.Contains(info, ", 0 bad") || !strings.Contains(info, "consistency:      ok") {
+		t.Fatalf("info:\n%s", info)
+	}
+}
+
+func TestEFSRm(t *testing.T) {
+	_, image := efsFile(t)
+	stdout, errs, code := runCLI(t, "rm", "-no-backup", image, "readme", "etc/link", "tty0")
+	if code != 0 || !strings.Contains(stdout, "removed etc/link") {
+		t.Fatalf("rm: %d %s %s", code, stdout, errs)
+	}
+	stdout, errs, code = runCLI(t, "rm", "-r", "-no-backup", image, "etc")
+	if code != 0 || !strings.Contains(stdout, "removed etc (3 entries)") {
+		t.Fatalf("rm -r: %d %s %s", code, stdout, errs)
+	}
+	out, _, _ := runCLI(t, "ls", image)
+	if strings.TrimSpace(out) != "" {
+		t.Fatalf("entries left:\n%s", out)
+	}
+	info, _, _ := runCLI(t, "info", image)
+	if !strings.Contains(info, "consistency:      ok") || !strings.Contains(info, "deleted 10") {
+		t.Fatalf("info:\n%s", info)
 	}
 }
 
