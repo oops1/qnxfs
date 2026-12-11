@@ -19,8 +19,8 @@ A file manager for QNX IFS and EFS images built on [headless-gui](https://github
 - "Image properties": startup and imagefs headers, checksums, list of the images in the file.
 - "File properties": type, inode with and without flag bits, recognized content (ELF: bitness, architecture, kind; script: the `#!` line).
 - EFS images (QNX flash filesystem): tree, viewer, extraction, properties. Compressed files (inflator format, LZO or UCL) are decompressed for viewing and extraction.
-- EFS editing is limited to replacing a regular uncompressed file with a file of exactly the same size: only the content bytes are rewritten, the filesystem structure is untouched (extent headers carry an ECC field that is not understood, so they are never changed). Sizes are compared before anything is written; if a chosen text file is shorter, the application offers to pad it with spaces (keeping a final newline). Before the first EFS replace in a run a warning is shown: the result is not verified on real hardware. Save / Save as become available after an edit and keep a one-time `.bak` like IFS. Deleting entries is not available for EFS.
-- For EFS the list shows the extent count and the first extent "unit:index" instead of offset and inode; compressed files are marked "compressed" in the type. EFS "Image properties": boot record, erase unit summary (data, spare, erased, erase counters), used and free space, extents, skipped entries. EFS "File properties": ctime, stored and uncompressed size, compression kind, extents.
+- EFS editing: replacing a regular file with content of any size (same size on an uncompressed file is rewritten in place; otherwise the existing extents are refilled and growth goes to new extents in free unit gaps) and deleting files, symlinks, devices and directories (a non-empty one recursively after a confirmation with the entry count). Each edit is applied to a copy, re-parsed and must pass the program's own consistency check, otherwise it is discarded and the document stays unchanged. Limits: no compaction — space of deleted and shrunk data is not returned, so the free space shown only decreases; a compressed (inflator) file is stored uncompressed after a replace; files with superseded extents and other unsupported layouts are refused. Before a growing replace the needed bytes are compared with the free space and the library is not called if they do not fit. Before the first EFS edit in a run a warning is shown: the result has not been verified on a real device, keep a backup. An image with bad header ECC or one failing the consistency check opens read-only (viewing and extraction still work). Save / Save as keep a one-time `.bak` like IFS; after saving the image is re-opened and checked again.
+- For EFS the list shows the extent count and the first extent "unit:index" instead of offset and inode; compressed files are marked "compressed" in the type. The status bar shows the space left for new content, "ECC: valid" or the number of bad header ECCs, and the consistency check result. EFS "Image properties": headers checked, bad ECC, check result, space for new content, boot record, erase unit summary (data, spare, erased, erase counters), used and free space, extents, skipped entries. EFS "File properties": ctime, stored and uncompressed size, whether compressed and the compression kind, extents.
 - Themes: system, light, dark. The system theme follows the Windows setting live.
 - Languages: Russian and English, switched without restart ("View -> Language").
 
@@ -51,7 +51,7 @@ ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-ima
 | Enter | open a directory or view a file |
 | Backspace | one level up |
 | Ctrl+E / Ctrl+Shift+E | extract the file / extract everything |
-| Ctrl+R | replace the file content (EFS: same size only) |
+| Ctrl+R | replace the file content |
 | Del | delete the entry |
 | Alt+Enter | properties of the selected entry |
 | Ctrl+I | image properties |

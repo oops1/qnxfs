@@ -15,26 +15,36 @@ func (a *App) efsStatus() string {
 	if d.Path == "" {
 		name = T("st.demo")
 	}
-	parts := []string{
-		name,
-		"EFS",
-		img.Endian.String() + "-endian",
-		Tf("st.units", HumanSize(img.UnitSize), len(img.Units), st.SpareUnits),
-		Tf("st.entries", len(img.Entries)),
-		Tf("st.space", HumanSize(st.UsedBytes), HumanSize(st.FreeBytes)),
-	}
-	if mp := img.Mountpoint; mp != "" {
-		parts = append(parts, Tf("st.mount", mp))
-	}
-	if d.Editable() {
-		parts = append(parts, T("st.sameSize"))
-	} else {
-		parts = append(parts, T("st.readOnly"))
-	}
+	parts := []string{name, "EFS"}
 	if d.Dirty() {
 		parts = append(parts, T("st.modified"))
 	}
+	if d.Editable() {
+		parts = append(parts, Tf("st.efsFree", HumanSize(d.efsFree)))
+	} else {
+		parts = append(parts, T("st.readOnly"))
+	}
+	parts = append(parts, eccText(d.efsBadECC), checkText(d.efsCheck), Tf("st.entries", len(img.Entries)))
+	if mp := img.Mountpoint; mp != "" {
+		parts = append(parts, Tf("st.mount", mp))
+	}
+	parts = append(parts, img.Endian.String()+"-endian",
+		Tf("st.units", HumanSize(img.UnitSize), len(img.Units), st.SpareUnits))
 	return strings.Join(parts, "  ·  ")
+}
+
+func eccText(bad int) string {
+	if bad == 0 {
+		return T("st.eccOK")
+	}
+	return Tf("st.eccBad", bad)
+}
+
+func checkText(err error) string {
+	if err == nil {
+		return T("st.checkOK")
+	}
+	return T("st.checkBad")
 }
 
 // efsProperties — «Свойства образа» для EFS.
@@ -57,6 +67,21 @@ func (a *App) efsProperties() {
 	add(T("p.entries"), len(img.Entries))
 	add(T("p.efsOmitted"), len(img.Omitted))
 	add(T("p.trailing"), Tf("bytes", FormatSize(img.Trailing)))
+
+	sec(T("sec.efsCheck"))
+	add(T("p.heads"), d.efsHeads)
+	add(T("p.badECC"), d.efsBadECC)
+	if d.efsCheck == nil {
+		add(T("p.check"), T("p.checkOK"))
+	} else {
+		add(T("p.check"), d.efsCheck.Error())
+	}
+	if d.Editable() {
+		add(T("p.editFree"), bytesH(d.efsFree))
+		add(T("p.editMode"), T("p.editYes"))
+	} else {
+		add(T("p.editMode"), Tf("p.editNo", d.eedErr))
+	}
 
 	sec(T("sec.efsBoot"))
 	b := img.Boot
@@ -154,10 +179,8 @@ func (a *App) efsEntryRows(x *efs.Entry, add func(string, any)) {
 			add(T("p.compKind"), T("p.notCompressed"))
 		}
 	}
-	if why := a.doc.EFSWhyNot(a.doc.findEntryFor(x)); why == "" {
-		add(T("p.replaceable"), T("p.replaceYes"))
-	} else {
-		add(T("p.replaceable"), Tf("p.replaceNo", T(why)))
+	if x.Kind == efs.KindFile {
+		add(T("p.compressed"), yesNo(x.Compressed))
 	}
 	add(T("p.extentN"), len(x.Extents))
 	add(T("p.firstExtent"), x.First)

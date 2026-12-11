@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"image"
 	"path/filepath"
 	"strings"
 
@@ -10,39 +9,43 @@ import (
 	"github.com/oops1/qnxfs/efs"
 )
 
-// replaceEFS — замена файла EFS файлом того же размера.
+// replaceEFS — замена файла EFS содержимым любого размера.
 func (a *App) replaceEFS(n *Node, data []byte, src string) {
-	title := Tf("err.replace", DisplayPath(n.Path))
-	if why := a.doc.EFSWhyNot(n.Entry); why != "" {
-		a.setMsg(T(why))
-		a.mb.ShowWarning(title, T(why))
+	x := a.doc.EFSEntry(n.Entry)
+	if x == nil || x.Kind != efs.KindFile {
+		a.setMsg(T("efs.notFile"))
+		a.mb.ShowWarning(Tf("err.replace", DisplayPath(n.Path)), T("efs.notFile"))
 		return
 	}
-	size := n.Entry.Size
-	if len(data) != size {
-		msg := Tf("efs.sizeMismatch", n.Name, FormatSize(size), src, FormatSize(len(data)))
-		a.setMsg(T("efs.sizeTitle"))
-		orig, _ := a.doc.ReadFile(n)
-		padded, ok := PadWithSpaces(orig, data, size)
-		if !ok {
-			a.mb.ShowWarning(T("efs.sizeTitle"), msg)
-			return
-		}
-		a.choice(T("efs.sizeTitle"), msg+"\n"+T("efs.padHint"), T("efs.pad"), func() {
-			a.confirmEFS(func() { a.doReplaceEFS(n, padded, src) })
-		})
+	if need := a.doc.EFSNeed(n, len(data)); need > a.doc.efsFree {
+		a.showEFSNoSpace(n, need, a.doc.efsFree)
 		return
 	}
-	a.confirmEFS(func() { a.doReplaceEFS(n, data, src) })
+	note := ""
+	if x.Compressed {
+		note = T("efs.packedNote")
+	}
+	a.confirmEFS(note, func() { a.doReplaceEFS(n, data, src) })
 }
 
-// confirmEFS — разовое предупреждение перед первой заменой.
-func (a *App) confirmEFS(next func()) {
-	if a.efsWarned {
+// showEFSNoSpace — не хватает места; правка не выполнялась.
+func (a *App) showEFSNoSpace(n *Node, need, free int) {
+	a.log.Warn("нет места в EFS", "entry", n.Path, "need", need, "free", free)
+	a.setMsg(T("efs.noSpaceTitle"))
+	a.mb.ShowWarning(T("efs.noSpaceTitle"), Tf("efs.noSpace", n.Name, FormatSize(need), FormatSize(free))+"\n"+T("efs.noReclaim"))
+}
+
+// confirmEFS: caveat once per run; extra — per-edit note.
+func (a *App) confirmEFS(extra string, next func()) {
+	msg := extra
+	if !a.efsWarned {
+		msg = strings.TrimSpace(T("efs.caution") + "\n\n" + extra)
+	}
+	if msg == "" {
 		next()
 		return
 	}
-	a.mb.ShowSeverity(T("efs.cautionTitle"), T("efs.caution"), widget.SeverityWarning, widget.MBYesNo, func(r widget.MessageBoxResult) {
+	a.mb.ShowSeverity(T("efs.cautionTitle"), msg+"\n\n"+T("efs.proceed"), widget.SeverityWarning, widget.MBYesNo, func(r widget.MessageBoxResult) {
 		if r == widget.MBResultYes {
 			a.efsWarned = true
 			next()
@@ -51,67 +54,43 @@ func (a *App) confirmEFS(next func()) {
 }
 
 func (a *App) doReplaceEFS(n *Node, data []byte, src string) {
-	k, err := a.doc.ReplaceSameSize(n, data)
+	info, err := a.doc.ReplaceEFS(n, data)
 	if err != nil {
 		a.log.Error("замена EFS", "entry", n.Path, "src", src, "err", err)
+		if errors.Is(err, efs.ErrNoSpace) {
+			a.showEFSNoSpace(n, a.doc.EFSNeed(n, len(data)), a.doc.efsFree)
+			return
+		}
 		text := efsErrText(err)
 		a.setMsg(strings.SplitN(text, "\n", 2)[0])
 		a.mb.ShowError(Tf("err.replace", DisplayPath(n.Path)), text)
 		return
 	}
 	a.afterEdit(n.Path)
-	a.log.Info("файл EFS заменён", "entry", n.Path, "src", src, "bytes", len(data), "extents", k)
-	a.setMsg(Tf("msg.efsReplaced", n.Name, FormatSize(len(data)), k))
+	a.log.Info("файл EFS заменён", "entry", n.Path, "src", src, "old", info.OldSize, "new", info.NewSize,
+		"inPlace", info.InPlace, "added", info.NewExtents, "freed", info.FreedExtents, "units", info.UnitsTouched)
+	if info.InPlace {
+		a.setMsg(Tf("msg.efsInPlace", n.Name, FormatSize(info.NewSize)))
+	} else {
+		a.setMsg(Tf("msg.efsReplaced", n.Name, FormatSize(info.OldSize), FormatSize(info.NewSize), info.NewExtents, info.FreedExtents))
+	}
 }
 
 // efsErrText — понятный текст ошибки библиотеки.
 func efsErrText(err error) string {
 	switch {
-	case errors.Is(err, efs.ErrCompressed):
-		return T("efs.compressed")
+	case errors.Is(err, efs.ErrNoSpace):
+		return T("err.efsNoSpace") + "\n" + err.Error()
 	case errors.Is(err, efs.ErrUnsupportedLayout):
 		return T("err.efsLayout") + "\n" + err.Error()
+	case errors.Is(err, efs.ErrInconsistent):
+		return T("err.efsInconsistent") + "\n" + err.Error()
+	case errors.Is(err, efs.ErrDirNotEmpty):
+		return T("err.efsNotEmpty")
 	case errors.Is(err, efs.ErrNotFile), errors.Is(err, efs.ErrNotFound):
 		return T("efs.notFile")
-	case errors.Is(err, efs.ErrSizeMismatch):
-		return T("err.efsSize")
 	}
 	return Tf("err.efsGeneric", err.Error())
-}
-
-// choice — сообщение с основной кнопкой action и «Отмена».
-func (a *App) choice(title, msg, action string, onAction func()) *widget.Dialog {
-	lines := strings.Split(msg, "\n")
-	w := 560
-	h := 136 + 24*len(lines)
-	dlg := widget.NewDialog(title, w, h)
-	dock := widget.NewDockPanel()
-	buttons := widget.NewStackPanel(widget.OrientationHorizontal)
-	buttons.SetDock(widget.DockBottom)
-	buttons.SetBounds(image.Rect(0, 0, w, 64))
-	buttons.Padding = 16
-	buttons.AddStretch()
-	act := widget.NewButton(action)
-	act.SetBounds(image.Rect(0, 0, 200, 32))
-	act.OnClick = func() { a.eng.CloseModal(dlg); onAction() }
-	cancel := widget.NewButton(T("dlg.cancel"))
-	cancel.SetBounds(image.Rect(0, 0, 110, 32))
-	cancel.OnClick = func() { a.eng.CloseModal(dlg) }
-	buttons.AddChild(act)
-	buttons.AddChild(cancel)
-	dock.AddChild(buttons)
-	for i, l := range lines {
-		lbl := widget.NewLabel(l, widget.CurrentTheme().LabelText)
-		lbl.PaddingX, lbl.PaddingY = 16, 3
-		lbl.Muted = i > 0 && i == len(lines)-1
-		lbl.SetDock(widget.DockTop)
-		lbl.SetBounds(image.Rect(0, 0, w, 24))
-		dock.AddChild(lbl)
-	}
-	dlg.DefaultAction = act.OnClick
-	dlg.SetContent(newInset(dock, 0, 8, 0, 0))
-	a.showDialog(dlg, act)
-	return dlg
 }
 
 // ─── Файловые диалоги и недавние файлы ──────────────────────────────────────

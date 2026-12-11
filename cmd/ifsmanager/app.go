@@ -205,7 +205,7 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 		return []widget.MenuItem{
 			{Text: T("cmd.entryProps"), Icon: a.menuIcon("props"), OnClick: func() { a.entryProperties(n) }},
 			{Separator: true},
-			{Text: T("cmd.deleteDir"), Icon: a.menuIcon("delete"), Shortcut: "Del", Disabled: a.isEFS(), OnClick: func() { a.deleteNode(n) }},
+			{Text: T("cmd.deleteDir"), Icon: a.menuIcon("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: func() { a.deleteNode(n) }},
 		}
 	}
 
@@ -397,13 +397,10 @@ func (a *App) allowed(cmd string) bool {
 	if cmd != "save" && cmd != "saveas" && cmd != "replace" && cmd != "delete" {
 		return true
 	}
-	switch cmd {
-	case "replace":
-		return a.doc.Editable()
-	case "save", "saveas":
+	if cmd == "save" || cmd == "saveas" {
 		return a.doc.Dirty()
 	}
-	return false
+	return a.doc.Editable()
 }
 
 // applyIcons перерисовывает значки под цвет темы.
@@ -977,15 +974,12 @@ func (a *App) refuse(cmd string) bool {
 	if a.allowed(cmd) {
 		return false
 	}
-	msg := T("msg.efsRO")
-	switch cmd {
-	case "save", "saveas":
+	msg := T("msg.efsLocked")
+	if a.doc.eedErr != nil {
+		msg += "\n" + a.doc.eedErr.Error()
+	}
+	if cmd == "save" || cmd == "saveas" {
 		msg = T("msg.noChanges")
-	case "replace":
-		msg = T("msg.efsNoEditor")
-		if a.doc.eedErr != nil {
-			msg += "\n" + a.doc.eedErr.Error()
-		}
 	}
 	a.setMsg(strings.SplitN(msg, "\n", 2)[0])
 	a.mb.ShowInfo(appName, msg)
@@ -1054,7 +1048,10 @@ func (a *App) openPath(path string) {
 				"entries", len(d.Entries()), "took", time.Since(start))
 			a.setDoc(d, "", "")
 			a.rememberFile(path)
-			if d.ReadOnly != nil && !d.IsEFS() {
+			switch {
+			case d.ReadOnly != nil && d.IsEFS():
+				a.mb.ShowWarning(appName, T("msg.efsLocked")+"\n"+d.ReadOnly.Error())
+			case d.ReadOnly != nil:
 				a.mb.ShowWarning(appName, Tf("err.readOnly", d.ReadOnly.Error()))
 			}
 			a.setMsg(Tf("msg.opened", d.Name))
@@ -1297,9 +1294,14 @@ func (a *App) deleteNode(n *Node) {
 	name := DisplayPath(n.Path)
 	ask := func(title, msg string, tree bool) {
 		a.mb.ShowSeverity(title, msg, widget.SeverityWarning, widget.MBYesNo, func(r widget.MessageBoxResult) {
-			if r == widget.MBResultYes {
-				a.doDelete(n, tree)
+			if r != widget.MBResultYes {
+				return
 			}
+			if a.isEFS() {
+				a.confirmEFS("", func() { a.doDelete(n, tree) })
+				return
+			}
+			a.doDelete(n, tree)
 		})
 	}
 	switch cnt := n.CountDescendants(); {
@@ -1321,6 +1323,13 @@ func (a *App) doDelete(n *Node, tree bool) {
 		err = a.doc.Delete(n)
 	}
 	a.afterEdit("")
+	if err != nil && a.isEFS() {
+		a.log.Error("удаление EFS", "path", n.Path, "err", err)
+		text := efsErrText(err)
+		a.setMsg(strings.SplitN(text, "\n", 2)[0])
+		a.mb.ShowError(Tf("err.delete", DisplayPath(n.Path)), text)
+		return
+	}
 	if err != nil {
 		a.showErr(Tf("err.delete", DisplayPath(n.Path)), err)
 		return

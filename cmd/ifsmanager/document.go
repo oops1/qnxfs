@@ -21,13 +21,17 @@ type Document struct {
 	Tree      *Node
 	Format    DocFormat // FormatIFS или FormatEFS
 
-	efs      *efs.Image
-	efsStats efs.Stats
-	eed      *efs.Editor // nil — EFS только для чтения
-	eedErr   error
-	entries  []qnxifs.Entry // записи EFS в общей модели
-	ext      map[*qnxifs.Entry]*efs.Entry
-	heads    map[*qnxifs.Entry][]byte
+	efs       *efs.Image
+	efsStats  efs.Stats
+	eed       *efs.Editor // nil — EFS только для чтения
+	eedErr    error
+	efsCheck  error // result of Check
+	efsBadECC int
+	efsFree   int            // bytes for new content
+	efsHeads  int            // headers checked
+	entries   []qnxifs.Entry // записи EFS в общей модели
+	ext       map[*qnxifs.Entry]*efs.Entry
+	heads     map[*qnxifs.Entry][]byte
 
 	slack        int // кэш Slack(); slackKnown=false — не считан
 	slackBounded bool
@@ -183,6 +187,10 @@ func (d *Document) ReadFile(n *Node) ([]byte, error) {
 
 // Delete удаляет запись (каталог — только пустой).
 func (d *Document) Delete(n *Node) error {
+	if d.IsEFS() {
+		_, err := d.deleteEFS(n, false)
+		return err
+	}
 	ed, err := d.editor()
 	if err != nil {
 		return err
@@ -197,6 +205,9 @@ func (d *Document) Delete(n *Node) error {
 
 // DeleteTree удаляет каталог рекурсивно; возвращает число записей.
 func (d *Document) DeleteTree(n *Node) (int, error) {
+	if d.IsEFS() {
+		return d.deleteEFS(n, true)
+	}
 	ed, err := d.editor()
 	if err != nil {
 		return 0, err
