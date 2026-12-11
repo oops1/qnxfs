@@ -1,6 +1,6 @@
-// IFS Manager — файловый менеджер образов QNX IFS.
+// IFS Manager — файловый менеджер образов QNX IFS и EFS.
 //
-//	ifsmanager [-lang ru|en] [-theme system|light|dark] [-log-level L] [-image N] [-shot DIR] [образ.ifs]
+//	ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-log-level L] [-image N] [-shot DIR] [образ]
 package main
 
 import (
@@ -59,6 +59,7 @@ func main() {
 	imageN := fs.Int("image", 1, T("flag.image"))
 	themeFlag := fs.String("theme", "", T("flag.theme"))
 	langFlag := fs.String("lang", "", T("flag.lang"))
+	formatFlag := fs.String("format", "auto", T("flag.format"))
 	fs.Usage = func() {
 		fmt.Fprintln(&usage, T("fatal.usage"))
 		fs.PrintDefaults()
@@ -80,6 +81,8 @@ func main() {
 		lang = l
 		SetLang(lang)
 	}
+	format, fok := ParseFormat(*formatFlag)
+	bad = bad || !fok
 	if *themeFlag != "" {
 		m, ok := ParseTheme(*themeFlag)
 		bad = bad || !ok
@@ -108,7 +111,7 @@ func main() {
 	}
 
 	if *shotDir != "" {
-		frames, err := RunShots(*shotDir, fs.Arg(0), *imageN-1, theme, lang, logger)
+		frames, err := RunShots(*shotDir, fs.Arg(0), *imageN-1, format, theme, lang, logger)
 		if err != nil {
 			logger.Error("кадры", "err", err)
 			fatal(console, err.Error())
@@ -139,6 +142,7 @@ func main() {
 	a := NewApp(eng, w, h, logger)
 	a.async = true
 	a.StartImage = *imageN - 1
+	a.Format = format
 	a.cfgPath, a.cfg = cfgPath, cfg
 	a.sysDark = window.DetectSystemTheme() == window.SystemThemeDark
 	eng.SetRoot(a.root)

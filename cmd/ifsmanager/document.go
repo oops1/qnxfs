@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 
+	"github.com/oops1/qnxfs/efs"
 	qnxifs "github.com/oops1/qnxfs/ifs"
 )
 
@@ -18,6 +19,13 @@ type Document struct {
 	img       *qnxifs.Image
 	ReadOnly  error // почему правка недоступна
 	Tree      *Node
+	Format    DocFormat // FormatIFS или FormatEFS
+
+	efs      *efs.Image
+	efsStats efs.Stats
+	entries  []qnxifs.Entry // записи EFS в общей модели
+	ext      map[*qnxifs.Entry]*efs.Entry
+	heads    map[*qnxifs.Entry][]byte
 
 	slack        int // кэш Slack(); slackKnown=false — не считан
 	slackBounded bool
@@ -26,7 +34,18 @@ type Document struct {
 
 // OpenDocument разбирает файл и открывает образ номер idx (с 0).
 func OpenDocument(path, name string, data []byte, idx int) (*Document, error) {
-	d := &Document{Path: path, Name: name, container: data, Active: -1}
+	return OpenDocumentAs(path, name, data, idx, FormatAuto)
+}
+
+// OpenDocumentAs открывает файл в заданном формате.
+func OpenDocumentAs(path, name string, data []byte, idx int, f DocFormat) (*Document, error) {
+	d := &Document{Path: path, Name: name, container: data, Active: -1, Format: FormatIFS}
+	if f == FormatEFS || f == FormatAuto && efs.Detect(data) {
+		if err := d.openEFS(); err != nil {
+			return nil, err
+		}
+		return d, nil
+	}
 	d.Images = qnxifs.ScanImages(data)
 	if len(d.Images) > 0 {
 		d.Active = max(0, min(idx, len(d.Images)-1))
@@ -152,14 +171,10 @@ func (d *Document) MultiImage() bool { return len(d.Images) > 1 }
 
 // ReadFile читает содержимое файла.
 func (d *Document) ReadFile(n *Node) ([]byte, error) {
-	if n == nil || n.Entry == nil || n.Entry.Kind != qnxifs.KindFile {
+	if n == nil {
 		return nil, qnxifs.ErrNotFile
 	}
-	b, ok := d.img.FileBytes(n.Entry)
-	if !ok {
-		return nil, Errf("err.outside", n.Path)
-	}
-	return b, nil
+	return d.ReadEntry(n.Entry)
 }
 
 // Delete удаляет запись (каталог — только пустой).
@@ -233,7 +248,7 @@ func (d *Document) Bytes() ([]byte, error) {
 
 // IsBootFile — файл указан в boot_ino заголовка.
 func (d *Document) IsBootFile(e *qnxifs.Entry) bool {
-	if e == nil {
+	if e == nil || d.img == nil {
 		return false
 	}
 	for _, ino := range d.img.Header.BootIno {

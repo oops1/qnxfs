@@ -167,7 +167,13 @@ func TestExtractAll(t *testing.T) {
 	entries := append([]qnxifs.Entry(nil), img.Entries...)
 	entries = append(entries, qnxifs.Entry{Path: "../evil", Kind: qnxifs.KindFile})
 	dest := t.TempDir()
-	st, err := ExtractAll(entries, img.FileBytes, dest)
+	read := func(e *qnxifs.Entry) ([]byte, error) {
+		if b, ok := img.FileBytes(e); ok {
+			return b, nil
+		}
+		return nil, qnxifs.ErrNotFile
+	}
+	st, err := ExtractAll(entries, read, dest)
 	if err != nil {
 		t.Fatal(err)
 	}

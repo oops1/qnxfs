@@ -18,7 +18,7 @@ import (
 )
 
 // RunShots рисует кадры без окна и пишет их в dir.
-func RunShots(dir, imagePath string, startImage int, theme ThemeMode, lang Lang, logger *slog.Logger) ([]string, error) {
+func RunShots(dir, imagePath string, startImage int, format DocFormat, theme ThemeMode, lang Lang, logger *slog.Logger) ([]string, error) {
 	widget.UseMemoryClipboard()
 	defer SetLang(CurrentLang())
 	SetLang(lang)
@@ -33,6 +33,7 @@ func RunShots(dir, imagePath string, startImage int, theme ThemeMode, lang Lang,
 	a.SetThemeMode(theme, false)
 	eng.SetFocus(a.grid)
 	a.StartImage = startImage
+	a.Format = format
 
 	if imagePath != "" {
 		a.openPath(imagePath) // синхронно: async=false
@@ -83,10 +84,7 @@ func RunShots(dir, imagePath string, startImage int, theme ThemeMode, lang Lang,
 	}{
 		{"1-main.png", func() error { return nil }},
 		{"2-subdir.png", func() error {
-			n := a.doc.Tree.Find("proc/boot")
-			if n == nil {
-				n = a.doc.Tree.NearestExisting("")
-			}
+			n := shotDir(a)
 			a.showDir(n, "")
 			if len(n.Children) > 0 {
 				selectPath(n.Children[0].Path)
@@ -94,7 +92,11 @@ func RunShots(dir, imagePath string, startImage int, theme ThemeMode, lang Lang,
 			return nil
 		}},
 		{"3-viewer-text.png", func() error {
-			if n := firstFile(a.doc.Tree, true, a); n != nil {
+			n := packedFile(a)
+			if n == nil {
+				n = firstFile(a.doc.Tree, true, a)
+			}
+			if n != nil {
 				a.viewNode(n)
 			}
 			return nil
@@ -136,6 +138,10 @@ func RunShots(dir, imagePath string, startImage int, theme ThemeMode, lang Lang,
 				return nil
 			}
 			a.showDir(n.Parent, n.Path)
+			if a.isEFS() {
+				key(widget.KeyR, widget.ModCtrl) // отказ: только чтение
+				return nil
+			}
 			a.replaceWith(n, []byte("заменено из IFS Manager\n"), "shot.txt")
 			start := time.Now()
 			_, err := a.doc.Bytes()
@@ -189,12 +195,11 @@ func RunShots(dir, imagePath string, startImage int, theme ThemeMode, lang Lang,
 					closeModal()
 					a.SetThemeMode(m, false)
 					a.SetLanguage(l, false)
-					dir := a.doc.Tree.Find("proc/boot")
-					if dir == nil {
-						dir = a.doc.Tree
-					}
+					dir := shotDir(a)
 					a.showDir(dir, "")
-					if len(dir.Children) > 1 {
+					if n := packedFile(a); n != nil && n.Parent == dir {
+						selectPath(n.Path)
+					} else if len(dir.Children) > 1 {
 						selectPath(dir.Children[1].Path)
 					}
 					return nil
@@ -229,6 +234,35 @@ func RunShots(dir, imagePath string, startImage int, theme ThemeMode, lang Lang,
 		}
 	}
 	return frames, nil
+}
+
+// shotDir — proc/boot, иначе каталог с наибольшим числом файлов.
+func shotDir(a *App) *Node {
+	if n := a.doc.Tree.Find("proc/boot"); n != nil && n.IsDir() {
+		return n
+	}
+	best, most := a.doc.Tree, 0
+	a.doc.Tree.Walk(func(n *Node) {
+		if !n.IsDir() {
+			return
+		}
+		files := len(n.Children) - len(n.Dirs())
+		if files > most {
+			best, most = n, files
+		}
+	})
+	return best
+}
+
+// packedFile — первый сжатый файл EFS или nil.
+func packedFile(a *App) *Node {
+	var found *Node
+	a.doc.Tree.Walk(func(n *Node) {
+		if x := a.doc.EFSEntry(n.Entry); found == nil && x != nil && x.Compressed {
+			found = n
+		}
+	})
+	return found
 }
 
 // firstFile: первый текстовый или крупнейший двоичный файл.

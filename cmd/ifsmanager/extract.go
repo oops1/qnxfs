@@ -84,7 +84,7 @@ type ExtractStats struct {
 }
 
 // FileReader отдаёт содержимое файловой записи.
-type FileReader func(e *qnxifs.Entry) ([]byte, bool)
+type FileReader func(e *qnxifs.Entry) ([]byte, error)
 
 // ExtractAll извлекает все записи в каталог dest.
 func ExtractAll(entries []qnxifs.Entry, read FileReader, dest string) (ExtractStats, error) {
@@ -127,9 +127,9 @@ func ExtractAll(entries []qnxifs.Entry, read FileReader, dest string) (ExtractSt
 				st.Dirs++
 			}
 		case qnxifs.KindFile:
-			data, ok := read(e)
-			if !ok {
-				fail(Errf("err.outside", e.Path))
+			data, err := read(e)
+			if err != nil {
+				fail(err)
 				continue
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
