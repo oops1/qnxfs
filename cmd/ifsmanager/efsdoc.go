@@ -84,9 +84,13 @@ func openEFSEditor(data []byte) (ed *efs.Editor, err error) {
 func (d *Document) setEFSImage(img *efs.Image) {
 	d.efs = img
 	d.efsStats = img.Stats()
-	d.efsBadECC = img.VerifyECC()
+	d.efsECCValid, d.efsBadECC, d.efsNoECC = img.ECCStats()
 	d.efsCheck = img.Check()
 	d.efsFree = img.Free()
+	d.efsReclaim = 0
+	if d.eed != nil && d.efsCheck == nil {
+		d.efsReclaim = d.eed.Reclaimable()
+	}
 	d.efsHeads = 0
 	for i := range img.Units {
 		d.efsHeads += len(img.Units[i].Heads)
@@ -121,6 +125,9 @@ func (d *Document) efsEdit(op func(*efs.Editor) error) (err error) {
 	if err := op(d.eed); err != nil {
 		return err
 	}
+	if !d.eed.Dirty() {
+		return nil
+	}
 	d.modified = true
 	d.container = d.eed.Bytes()
 	d.setEFSImage(d.eed.Image())
@@ -152,6 +159,15 @@ func (d *Document) ReplaceEFS(n *Node, content []byte) (info efs.ReplaceInfo, er
 	return info, err
 }
 
+// CompactEFS repacks units; no-op leaves the document clean.
+func (d *Document) CompactEFS() (info efs.CompactInfo, err error) {
+	err = d.efsEdit(func(ed *efs.Editor) error {
+		info, err = ed.Compact()
+		return err
+	})
+	return info, err
+}
+
 // deleteEFS removes an entry; tree — recursively.
 func (d *Document) deleteEFS(n *Node, tree bool) (cnt int, err error) {
 	p, err := d.efsPath(n)
@@ -170,9 +186,10 @@ func (d *Document) deleteEFS(n *Node, tree bool) (cnt int, err error) {
 }
 
 // EFSNeed — extra bytes a replace would allocate.
+// Compressed targets: unknown, 0.
 func (d *Document) EFSNeed(n *Node, size int) int {
 	x := d.EFSEntry(n.Entry)
-	if x == nil {
+	if x == nil || x.Compressed {
 		return 0
 	}
 	return size - x.Size

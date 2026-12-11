@@ -23,6 +23,7 @@ const usage = `usage:
   qnxfs [-format F] [-image N] extract [-image N] IMAGE DIR
   qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
   qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
+  qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
 filesystems are detected by content, anything else is read as IFS).
@@ -31,7 +32,8 @@ an EFS file holds one filesystem, so N must be 1.
 -raw (cat, EFS only) writes stored bytes instead of decompressed content.
 EFS edits keep the file length: replace refills the file's extents
 and appends new ones in free unit space (compressed files are stored
-uncompressed); rm marks extents deleted. Space is not reclaimed.
+uncompressed); rm marks extents deleted. compact (EFS only) repacks
+units to regain that space; replace compacts by itself when needed.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -99,7 +101,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	cmds := map[string]func([]string, *imageFlag, io.Writer, io.Writer) error{
 		"info": cmdInfo, "ls": cmdLs, "cat": cmdCat, "extract": cmdExtract,
-		"rm": cmdRm, "replace": cmdReplace,
+		"rm": cmdRm, "replace": cmdReplace, "compact": cmdCompact,
 	}
 	fn, ok := cmds[args[0]]
 	if !ok {
@@ -250,8 +252,14 @@ func cmdInfo(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		fmt.Fprintf(w, "  compression:    %s%s\n", s.Compress, map[bool]string{true: " (gzip framing)"}[img.GzipFramed])
 		fmt.Fprintf(w, "  startup_size:   %#x\n  stored_size:    %#x\n  imagefs_size:   %#x\n", s.StartupSize, s.StoredSize, s.ImagefsSize)
 		fmt.Fprintf(w, "  ram_paddr:      %#x\n  ram_size:       %#x\n  image_paddr:    %#x\n", s.RamPaddr, s.RamSize, s.ImagePaddr)
+		if s.Zero0 != 0 || s.Reserved != [3]uint32{} {
+			fmt.Fprintf(w, "  reserved:       %#x %#x %#x %#x\n", s.Zero0, s.Reserved[0], s.Reserved[1], s.Reserved[2])
+		}
 		if c, ok := img.StartupChecksum(); ok {
 			fmt.Fprintf(w, "  checksum:       %s\n", checksumText(c))
+		}
+		if c, ok := img.StoredChecksum(); ok {
+			fmt.Fprintf(w, "  stored sum:     %s\n", checksumText(c))
 		}
 		if ed, err := qnxifs.NewEditor(img); err == nil {
 			fmt.Fprintf(w, "  slack:          %s\n", slackText(ed))
@@ -433,6 +441,7 @@ func cmdExtract(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return err
 	}
 	files, skipped := 0, 0
+	seen := map[string]int{}
 	for i := range img.Entries {
 		e := &img.Entries[i]
 		target, err := safePath(dir, e.Path)
@@ -448,6 +457,12 @@ func cmdExtract(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 			data, ok := img.FileBytes(e)
 			if !ok {
 				return fmt.Errorf("%s: data out of bounds", e.Path)
+			}
+			// duplicate paths get a numbered suffix
+			seen[e.Path]++
+			if n := seen[e.Path]; n > 1 {
+				target = fmt.Sprintf("%s (%d)", target, n)
+				fmt.Fprintf(stderr, "duplicate path /%s saved as %s\n", e.Path, filepath.Base(target))
 			}
 			if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
 				err = os.WriteFile(target, data, os.FileMode(e.Mode&0o755|0o600))

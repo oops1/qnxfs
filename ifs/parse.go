@@ -6,9 +6,14 @@ import (
 )
 
 // ParseOptions tunes parsing; zero Limits fields select defaults.
+//
+// By default non-zero reserved startup fields are accepted.
+// StrictStartupHeader rejects them; LenientStartupHeader also
+// ignores flags2 and wins over StrictStartupHeader.
 type ParseOptions struct {
 	Limits               Limits
 	LenientStartupHeader bool
+	StrictStartupHeader  bool
 }
 
 // Checksums is a stored and recomputed trailer checksum pair.
@@ -59,7 +64,7 @@ func ParseWithOptions(data []byte, opts ParseOptions) (*Image, error) {
 	if bytes.HasPrefix(data, []byte(ImageSignature)) {
 		return ParseImagefsWithLimits(data, limits)
 	}
-	off, startup, ok := findStartupHeader(data, opts.LenientStartupHeader)
+	off, startup, ok := findStartupHeader(data, checkFor(opts))
 	if !ok {
 		return nil, ErrBadStartupHeader
 	}

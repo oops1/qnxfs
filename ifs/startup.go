@@ -92,7 +92,28 @@ type StartupHeader struct {
 	PrebootSize  uint16
 	Endian       Endian
 	Compress     Compress
-	Flags1       uint8 // raw flags1 byte
+	Flags1       uint8     // raw flags1 byte
+	Zero0        uint16    // raw u16 at offset 50
+	Reserved     [3]uint32 // raw zero[3] at offset 52
+}
+
+// headerCheck selects startup header validation strictness.
+type headerCheck uint8
+
+const (
+	checkDefault headerCheck = iota // reserved fields ignored
+	checkStrict                     // reserved fields must be zero
+	checkLenient                    // flags2 and reserved ignored
+)
+
+func checkFor(o ParseOptions) headerCheck {
+	switch {
+	case o.LenientStartupHeader:
+		return checkLenient
+	case o.StrictStartupHeader:
+		return checkStrict
+	}
+	return checkDefault
 }
 
 func isStartupMagic(b []byte) bool {
@@ -101,12 +122,14 @@ func isStartupMagic(b []byte) bool {
 			b[0] == 0x00 && b[1] == 0xFF && b[2] == 0x7E && b[3] == 0xEB)
 }
 
-// FindStartupHeader scans data for a strictly valid startup header.
+// FindStartupHeader scans data for a valid startup header.
+//
+// Non-zero reserved fields are accepted; see ParseOptions.
 func FindStartupHeader(data []byte) (offset int, hdr StartupHeader, ok bool) {
-	return findStartupHeader(data, false)
+	return findStartupHeader(data, checkDefault)
 }
 
-func findStartupHeader(data []byte, lenient bool) (int, StartupHeader, bool) {
+func findStartupHeader(data []byte, mode headerCheck) (int, StartupHeader, bool) {
 	if len(data) < StartupHeaderSize {
 		return 0, StartupHeader{}, false
 	}
@@ -118,7 +141,7 @@ func findStartupHeader(data []byte, lenient bool) (int, StartupHeader, bool) {
 		if !isStartupMagic(data[off : off+4]) {
 			continue
 		}
-		if hdr, err := parseStartupHeader(data, off, lenient); err == nil {
+		if hdr, err := parseStartupHeader(data, off, mode); err == nil {
 			return off, hdr, true
 		}
 	}
@@ -126,11 +149,18 @@ func findStartupHeader(data []byte, lenient bool) (int, StartupHeader, bool) {
 }
 
 // ParseStartupHeader parses and validates the startup header at offset.
+//
+// Non-zero reserved fields are kept in Zero0 and Reserved.
 func ParseStartupHeader(data []byte, offset int) (StartupHeader, error) {
-	return parseStartupHeader(data, offset, false)
+	return parseStartupHeader(data, offset, checkDefault)
 }
 
-func parseStartupHeader(data []byte, offset int, lenient bool) (StartupHeader, error) {
+// ParseStartupHeaderStrict also requires zero reserved fields.
+func ParseStartupHeaderStrict(data []byte, offset int) (StartupHeader, error) {
+	return parseStartupHeader(data, offset, checkStrict)
+}
+
+func parseStartupHeader(data []byte, offset int, mode headerCheck) (StartupHeader, error) {
 	if offset < 0 || offset > len(data) {
 		return StartupHeader{}, ErrBadOffset
 	}
@@ -148,10 +178,10 @@ func parseStartupHeader(data []byte, offset int, lenient bool) (StartupHeader, e
 	if o.Uint16(b[4:]) != StartupHdrVersion {
 		return StartupHeader{}, ErrBadStartupHeader
 	}
-	if !lenient && b[7] != 0 {
+	if mode != checkLenient && b[7] != 0 {
 		return StartupHeader{}, ErrBadStartupHeader
 	}
-	if !lenient {
+	if mode == checkStrict {
 		for _, z := range b[50:64] {
 			if z != 0 {
 				return StartupHeader{}, ErrBadStartupHeaderZeros
@@ -182,7 +212,7 @@ func parseStartupHeader(data []byte, offset int, lenient bool) (StartupHeader, e
 		return StartupHeader{}, &UnknownCompressionError{Flags: flags1 & 0x1c}
 	}
 
-	return StartupHeader{
+	h := StartupHeader{
 		HeaderSize:   headerSize,
 		Machine:      int16(o.Uint16(b[10:])),
 		StartupVaddr: o.Uint32(b[12:]),
@@ -198,5 +228,10 @@ func parseStartupHeader(data []byte, offset int, lenient bool) (StartupHeader, e
 		Endian:       endian,
 		Compress:     comp,
 		Flags1:       flags1,
-	}, nil
+		Zero0:        o.Uint16(b[50:]),
+	}
+	for i := range h.Reserved {
+		h.Reserved[i] = o.Uint32(b[52+4*i:])
+	}
+	return h, nil
 }

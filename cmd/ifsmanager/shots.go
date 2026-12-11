@@ -276,10 +276,21 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 					return nil
 				}
 				a.showDir(n.Parent, n.Path)
-				a.replaceWith(n, demoBinary(n.Entry.Size+a.doc.efsFree+4096, 7), "huge.bin")
+				a.replaceWith(n, demoBinary(n.Entry.Size+a.doc.efsFree+a.doc.efsReclaim+4096, 7), "huge.bin")
 				return nil
 			}},
-		}
+			{"8d-efs-compact-ask.png", func() error {
+				closeModal()
+				a.cmdCompact()
+				return nil
+			}},
+			{"8e-efs-compacted.png", func() error {
+				closeModal()
+				if a.compactWhyNot() == "" {
+					a.doCompact()
+				}
+				return nil
+			}}}
 		steps = append(steps[:8], append(extra, steps[8:]...)...)
 	}
 	for _, s := range steps {

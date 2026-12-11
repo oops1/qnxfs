@@ -21,17 +21,19 @@ type Document struct {
 	Tree      *Node
 	Format    DocFormat // FormatIFS или FormatEFS
 
-	efs       *efs.Image
-	efsStats  efs.Stats
-	eed       *efs.Editor // nil — EFS только для чтения
-	eedErr    error
-	efsCheck  error // result of Check
-	efsBadECC int
-	efsFree   int            // bytes for new content
-	efsHeads  int            // headers checked
-	entries   []qnxifs.Entry // записи EFS в общей модели
-	ext       map[*qnxifs.Entry]*efs.Entry
-	heads     map[*qnxifs.Entry][]byte
+	efs                   *efs.Image
+	efsStats              efs.Stats
+	eed                   *efs.Editor // nil — EFS только для чтения
+	eedErr                error
+	efsCheck              error // result of Check
+	efsBadECC             int
+	efsECCValid, efsNoECC int
+	efsReclaim            int            // bytes Compact would regain
+	efsFree               int            // bytes for new content
+	efsHeads              int            // headers checked
+	entries               []qnxifs.Entry // записи EFS в общей модели
+	ext                   map[*qnxifs.Entry]*efs.Entry
+	heads                 map[*qnxifs.Entry][]byte
 
 	slack        int // кэш Slack(); slackKnown=false — не считан
 	slackBounded bool

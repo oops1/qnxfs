@@ -235,7 +235,13 @@ func (a *App) cmdProperties() {
 		add("imagefs_paddr", hex(s.ImagefsPaddr))
 		add("imagefs_size", FormatSize(int(s.ImagefsSize)))
 		add("preboot_size", s.PrebootSize)
+		if s.Zero0 != 0 || s.Reserved != [3]uint32{} {
+			add(T("p.reserved"), fmt.Sprintf("%#x %#x %#x %#x", s.Zero0, s.Reserved[0], s.Reserved[1], s.Reserved[2]))
+		}
 		add(T("p.startupSum"), sum(img.StartupChecksum()))
+		if c, ok := img.StoredChecksum(); ok {
+			add(T("p.storedSum"), sum(c, ok))
+		}
 	}
 
 	sec(T("sec.imagefs"))

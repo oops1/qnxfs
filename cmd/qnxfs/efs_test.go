@@ -298,7 +298,7 @@ func TestEFSRefusals(t *testing.T) {
 	}{
 		{[]string{"rm", image, "etc"}, []string{"directory not empty", "(use -r)", "nothing written"}},
 		{[]string{"rm", "-o", out, image, "nope"}, []string{"not found"}},
-		{[]string{"replace", image, "etc/conf", huge}, []string{"not enough free space", "available", "nothing written"}},
+		{[]string{"replace", image, "etc/conf", huge}, []string{"not enough free space", "free, 0 reclaimable", "nothing written"}},
 		{[]string{"replace", "-o", out, image, "etc", small}, []string{"not a regular file (dir)"}},
 		{[]string{"replace", image, "etc/link", small}, []string{"not a regular file (symlink)"}},
 		{[]string{"replace", image, "tty0", small}, []string{"not a regular file (char)"}},
@@ -379,7 +379,7 @@ func TestEFSReplace(t *testing.T) {
 		}
 	}
 	info, _, _ := runCLI(t, "info", image)
-	if !strings.Contains(info, ", 0 bad") || !strings.Contains(info, "consistency:      ok") {
+	if !strings.Contains(info, " valid, 0 bad, 0 without ECC") || !strings.Contains(info, "consistency:      ok") {
 		t.Fatalf("info:\n%s", info)
 	}
 }
@@ -428,4 +428,69 @@ func TestEFSFormatAndImageFlags(t *testing.T) {
 	if out, _, code := runCLI(t, "-format", "ifs", "ls", ifsImage); code != 0 || !strings.Contains(out, "/bin/hello") {
 		t.Fatal("-format ifs on IFS")
 	}
+}
+
+func TestEFSCompact(t *testing.T) {
+	dir, image := efsFile(t)
+	orig := mustRead(t, image)
+	out := filepath.Join(dir, "out.efs")
+	// Pristine: nothing to do, nothing written.
+	stdout, errs, code := runCLI(t, "compact", "-o", out, image)
+	if code != 0 || !strings.Contains(stdout, "nothing to compact") {
+		t.Fatalf("pristine: %d %s %s", code, stdout, errs)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("output written for a no-op")
+	}
+	ed, err := efs.OpenEditor(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := ed.Compact(); err != nil || len(info.Units) != 0 || ed.Dirty() {
+		t.Fatalf("library pristine: %+v %v", info, err)
+	}
+
+	if _, errs, code := runCLI(t, "rm", "-no-backup", image, "etc/zip.txt", "readme"); code != 0 {
+		t.Fatalf("rm: %s", errs)
+	}
+	info, _, _ := runCLI(t, "info", image)
+	if !strings.Contains(info, "reclaimable ") || strings.Contains(info, "reclaimable 0\n") {
+		t.Fatalf("info:\n%s", info)
+	}
+	stdout, errs, code = runCLI(t, "compact", "-o", out, image)
+	if code != 0 || !strings.Contains(stdout, "compacted 1 units [0]") || !strings.Contains(stdout, "bytes regained") {
+		t.Fatalf("compact: %d %s %s", code, stdout, errs)
+	}
+	if s, _, _ := runCLI(t, "cat", out, "etc/conf"); s != "key=value\n" {
+		t.Fatalf("conf after compact %q", s)
+	}
+	if s, _, _ := runCLI(t, "info", out); !strings.Contains(s, "consistency:      ok") || !strings.Contains(s, "reclaimable 0\n") {
+		t.Fatalf("info after:\n%s", s)
+	}
+
+	// Replace that only fits after compaction.
+	free := mustParseEFS(t, image).Free()
+	big := filepath.Join(dir, "big.bin")
+	os.WriteFile(big, bytes.Repeat([]byte("b"), 10+free+50), 0o644)
+	stdout, errs, code = runCLI(t, "replace", "-no-backup", image, "etc/conf", big)
+	if code != 0 || !strings.Contains(stdout, "compacted the image first") {
+		t.Fatalf("auto compact: %d %s %s", code, stdout, errs)
+	}
+	if s, _, _ := runCLI(t, "cat", image, "etc/conf"); len(s) != 10+free+50 {
+		t.Fatalf("conf size %d", len(s))
+	}
+
+	_, ifsImage := testImage(t)
+	if _, errs, code := runCLI(t, "compact", ifsImage); code != 1 || !strings.Contains(errs, "EFS images only") {
+		t.Fatalf("IFS: %d %s", code, errs)
+	}
+}
+
+func mustParseEFS(t *testing.T, p string) *efs.Image {
+	t.Helper()
+	img, err := efs.Parse(mustRead(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
 }

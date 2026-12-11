@@ -56,6 +56,8 @@ type Editor struct {
 	origRegionLength int
 	origRegion       []byte      // original uncompressed region
 	chunks           []origChunk // nil: no chunk reuse
+	chainTail        []byte      // LZO/UCL: stored bytes after terminator
+	sumTrailer       bool        // chainTail is pad plus image checksum
 
 	pre, fs, post []byte // region = pre + image(ImageSize) + post
 	endian        Endian
@@ -137,6 +139,11 @@ func NewEditor(img *Image) (*Editor, error) {
 			ed.chunks = chunkTable(ed.orig[ed.startupEnd:ed.storedEnd], region, ed.comp)
 			if ed.chunks != nil {
 				ed.origRegion = region
+			}
+			if ed.comp == CompressLzo || ed.comp == CompressUcl {
+				ed.chainTail, _ = chainTail(ed.orig[ed.startupOff:ed.storedEnd], ed.startup.StartupSize)
+				c, ok := img.StoredChecksum()
+				ed.sumTrailer = ok && c.Valid()
 			}
 		}
 	}
@@ -500,6 +507,10 @@ func (ed *Editor) Bytes() ([]byte, error) {
 	out = append(out, ed.orig[:ed.startupOff]...)
 	out = append(out, sec...)
 	out = append(out, stored...)
+	if ed.sumTrailer {
+		end := len(out) - 4
+		so.PutUint32(out[end:], ChecksumRegion(out[ed.startupOff:end], ed.startup.Endian))
+	}
 	return append(out, suffix...), nil
 }
 
@@ -532,8 +543,22 @@ func (ed *Editor) encode() (*encoded, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ed.dirty && (ed.comp == CompressLzo || ed.comp == CompressUcl) {
+		e.stored = ed.withChainTail(e.stored)
+	}
 	ed.enc = e
 	return e, nil
+}
+
+// withChainTail re-adds the bytes that followed the terminator.
+//
+// A checksum trailer is re-padded; Bytes fills in the word.
+func (ed *Editor) withChainTail(chain []byte) []byte {
+	if !ed.sumTrailer {
+		return append(chain, ed.chainTail...)
+	}
+	pad := (4 - (ed.startup.StartupSize+len(chain))%4) % 4
+	return append(chain, make([]byte, pad+4)...)
 }
 
 // fillRun returns the filler byte and length of the padding run.

@@ -9,6 +9,8 @@ package efs
 // and the code is the XOR of those positions. Data and code are
 // stored inverted, so erased fields give 0xFF. Status words are
 // not covered: deleting or the LAST flag never change the ECC.
+//
+// Some images have no ECC: bytes 12..14 are always 0xFF.
 
 var hammingPos [48]byte
 
@@ -41,14 +43,37 @@ func HeaderECC(h []byte) [3]byte {
 	return [3]byte{hammingInv(h[18:24]), hammingInv(h[24:28]), hammingInv(h[28:32])}
 }
 
-// VerifyECC counts programmed headers whose ECC does not match.
-func (img *Image) VerifyECC() (bad int) {
+var noECC = [3]byte{0xff, 0xff, 0xff}
+
+// ECCStats counts headers with valid, bad and no ECC.
+func (img *Image) ECCStats() (valid, bad, none int) {
 	for ui := range img.Units {
 		for hi := range img.Units[ui].Heads {
-			if !img.Units[ui].Heads[hi].ECCValid {
+			h := &img.Units[ui].Heads[hi]
+			switch {
+			case !img.HasECC && h.ECC == noECC:
+				none++
+			case h.ECCValid:
+				valid++
+			default:
 				bad++
 			}
 		}
 	}
+	return
+}
+
+// VerifyECC counts headers whose ECC breaks the image convention.
+func (img *Image) VerifyECC() (bad int) {
+	_, bad, _ = img.ECCStats()
 	return bad
+}
+
+// seal writes the ECC bytes in the image convention.
+func (img *Image) seal(hb []byte) {
+	e := noECC
+	if img.HasECC {
+		e = HeaderECC(hb)
+	}
+	copy(hb[12:15], e[:])
 }
