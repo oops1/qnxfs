@@ -159,6 +159,7 @@ The output image has the length of the input and is meant to be written to flash
 - **Compact** (`ed.Compact()`, `ed.Reclaimable()`) regains the space of deleted, shrunk and superseded extents, unit by unit, as the driver's reclaim would leave a unit (without moving it to the spare unit). Logical unit numbers, unit headers and every live header index stay; live text is repacked downwards in its original order and alignment, the moved headers get a new text offset (and ECC byte 12), the regained area is erased (0xFF). A stale header that a directory walk still passes through (a deleted dirent whose `next` links live siblings, an old version with a `super` pointer) keeps its status and pointers but owns no text (size 0). Other stale headers become deleted slots with size 0 and no pointers, or are erased when they follow the last kept header; LAST moves to the new final header. Units with nothing to regain stay byte-identical; a pristine mkefs image is left unchanged. Every file is read back and compared before the result is accepted. `Replace` compacts by itself when the content fits only after compaction (`ReplaceInfo.Compacted`); `ErrNoSpace` reports needed, free and reclaimable bytes.
 - Growth and delete only clear bits (as programming flash does). Shrinking rewrites an already programmed size and `next` pointer and erases the tail; flash could not do that without an erase, but the result looks like a fresh mkefs image.
 - Every edit is all-or-nothing: the result is re-parsed, must pass `Check()` and must list the same entries (except the edited ones) with the same extents.
+- `ed.Batch(fn)` runs many edits as one: inside `fn` the methods work as usual and see each other's results, but the whole-image verification runs once at the end (`Check()`, every untouched entry identical to its state before the batch including content, every written entry holding what its last operation wrote, only cleared bits unless something was rewritten or compacted). If `fn` returns an error or the verification fails, the editor returns to its state before the batch; a failed operation inside `fn` alone undoes nothing. A nested `Batch` just runs its `fn`. Adding 550 small entries to an image with 3700 entries takes about 0.6 s in a batch and 5.4 s one by one. `qnxfs add -r` uses a batch.
 - Unit headers, their MD5, ages and erase counters are never touched (the MD5 does not depend on unit content).
 - Files with superseded or split extents and XIP extents are refused for resizing (`ErrUnsupportedLayout`); `ReplaceSameSize` still works for them.
 - A FIFO has one empty extent of the directory type as its data chain (mkefs writes it so); it is read as an empty node and deleted like a file.
@@ -203,6 +204,20 @@ out, err := ed.Bytes()                             // the whole file, other imag
 
 `ScanImages` looks for strictly valid startup headers whose `stored_size` fits in the data and continues the search from the end of each image found, so look-alike bytes inside an image are not taken for a new one. An empty result means there are no boot images (the file may be a bare `imagefs`). The editor edits any one of the images; everything before its startup header (including earlier images) and everything after it is preserved.
 
+## Image mark
+
+Some platforms' boot loaders keep an image mark - kind and version - in the reserved part of the startup header. The mark word sits at offset 68 when the u16 at offset 64 is `0x8000`, otherwise in `zero[0]` at offset 52 (the older placement). The top four bits are the kind: `0` unmarked, `1` application, `3` emergency; such a loader scans the flash and starts the first image of the kind it wants, falling back to an emergency image. The low 28 bits are kept as a version; the loader does not compare them.
+
+```go
+m, ok := img.Startup.Mark()        // ok is false for a plain image (mark 0)
+fmt.Println(m.Kind(), m.Version()) // emergency 24
+next, _ := ifs.NewMark(ifs.MarkApplication, m.Version())
+ed.SetMark(next)                   // or ed.SetMark(ifs.Mark(0x10000018))
+out, _ := ed.Bytes()
+```
+
+`SetMark` changes only the mark word; the startup checksum (if it was valid) is recomputed, and so is a whole-image checksum trailer, which in practice keeps its value. Unknown kinds and bits are preserved. Other edits keep the mark. Changing the kind changes which image the loader picks: marking the main image as emergency or the emergency one as application can make the device start a different image.
+
 ## Command-line tool
 
 ```
@@ -212,6 +227,7 @@ qnxfs cat     [-raw] IMAGE PATH          file content to stdout
 qnxfs extract IMAGE DIR                  regular files and directories into DIR
 qnxfs rm      [-r] [-o OUT] IMAGE PATH...   delete (EFS: marked deleted)
 qnxfs replace [-o OUT] IMAGE PATH FILE   replace PATH content with a local file
+qnxfs mark    [-kind K] [-version N] [-raw W] [-o OUT] IMAGE   print or set the image mark (IFS only)
 qnxfs compact [-o OUT] IMAGE             regain space of deleted extents (EFS only)
 qnxfs add     [-r] [-z] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE DEST LOCAL   add a file or a tree (EFS only)
 qnxfs mkdir   [-p] [-mode M] [-uid N] [-gid N] [-o OUT] IMAGE PATH              create a directory (EFS only)
@@ -229,8 +245,9 @@ The format is detected from the content: an EFS flash filesystem is read as EFS,
 | `-p` | `mkdir` | create missing parents; an existing directory is not an error |
 | `-mode M`, `-uid N`, `-gid N` | `add`, `mkdir` | octal permission bits, owner and group of the new entries (default: like the siblings and the parent, see "Editing EFS") |
 | `-z` | `add` | store files UCL-compressed when that is smaller |
-| `-o OUT` | `rm`, `replace`, `compact`, `add`, `mkdir`, `mv` | write the result to OUT instead of editing IMAGE in place |
-| `-no-backup` | `rm`, `replace`, `compact`, `add`, `mkdir`, `mv` | do not keep `IMAGE.bak` on in-place edits |
+| `-kind K`, `-version N`, `-raw W` | `mark` | set the mark kind (`application`, `emergency`, `none`; the version is kept), the version (the kind is kept) or the whole word; without them `mark` only prints |
+| `-o OUT` | `rm`, `replace`, `mark`, `compact`, `add`, `mkdir`, `mv` | write the result to OUT instead of editing IMAGE in place |
+| `-no-backup` | `rm`, `replace`, `mark`, `compact`, `add`, `mkdir`, `mv` | do not keep `IMAGE.bak` on in-place edits |
 
 Flags go before positional arguments. Without `-image`, `info` first prints one line per image found (number, offset, end, compression, `stored_size`, filler after it), then the details of the selected one, including the growth slack. Editing commands write the whole file, print the `stored_size` change, the number of reused blocks and the remaining slack; on `ErrNoSpace` nothing is written and an explanatory message is printed.
 

@@ -74,7 +74,7 @@ func (img *Image) compactUnit(ui int, buf []byte) (changed bool, freed int) {
 			cur = newOff[hi] + h.TextSize
 		}
 	}
-	w := &hdrw{img, nil}
+	w := &hdrw{img: img}
 	for hi := 0; hi <= last; hi++ {
 		h := &u.Heads[hi]
 		off := u.Size - HeadSize*(hi+1)
@@ -181,6 +181,7 @@ func (ed *Editor) Compact() (CompactInfo, error) {
 		info.Reclaimed += gap(ed.img, ui) - gap(img, ui)
 	}
 	info.FreeAfter = ed.img.Free()
+	ed.batch.compact()
 	return info, nil
 }
 

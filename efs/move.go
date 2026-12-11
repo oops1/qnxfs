@@ -70,8 +70,8 @@ func (ed *Editor) move(path, newPath string, mayCompact bool) (MoveInfo, error) 
 	if _, ok := lookup(img, full); ok {
 		return MoveInfo{}, fmt.Errorf("%w: /%s", ErrExists, full)
 	}
-	if err := img.Check(); err != nil {
-		return MoveInfo{}, fmt.Errorf("before edit: %w", err)
+	if err := ed.checkFirst(); err != nil {
+		return MoveInfo{}, err
 	}
 	oui, oh, err := img.resolve(e.Current)
 	if err != nil {
@@ -105,10 +105,12 @@ func (ed *Editor) move(path, newPath string, mayCompact bool) (MoveInfo, error) 
 			ErrNoSpace, e.Path, len(text), img.Free(), rec)
 	}
 	dirent := slotPtr(img, plan[0][0])
-	w := &hdrw{img, slices.Clone(ed.data)}
+	w := ed.writer()
+	defer w.abort()
 	w.writeNew([]newExt{{s: plan[0][0], typ: ExtDir, text: text, next: noPtr}})
 	if lp.first {
 		ui, h, _ := img.resolve(parent.Current)
+		w.mark(ui)
 		t := w.buf[img.Units[ui].Offset+h.TextOffset:]
 		o.PutUint16(t[4:], dirent.Logical)
 		o.PutUint16(t[6:], dirent.Index)
@@ -117,24 +119,18 @@ func (ed *Editor) move(path, newPath string, mayCompact bool) (MoveInfo, error) 
 		w.setNext(w.head(ui, h.Index), dirent)
 	}
 	w.markDeleted(chainExt{e.Current, oui, oh})
-	before := ed.data
-	ni, err := Parse(w.buf)
-	if err != nil {
-		return MoveInfo{}, fmt.Errorf("re-parse failed, edit discarded: %w", err)
-	}
-	if err := ni.Check(); err != nil {
-		return MoveInfo{}, fmt.Errorf("%w, edit discarded", err)
-	}
-	for i := range w.buf {
-		if w.buf[i]&^before[i] != 0 {
-			return MoveInfo{}, fmt.Errorf("byte %#x: bits set, edit discarded", i)
+	units := w.changed()
+	err = ed.finish(w, func(ni *Image) error {
+		if err := w.onlyCleared(); err != nil {
+			return err
 		}
+		return sameMoved(img, ni, e.Path, full, dirent)
+	})
+	if err != nil {
+		return MoveInfo{}, err
 	}
-	if err := sameMoved(img, ni, e.Path, full, dirent); err != nil {
-		return MoveInfo{}, fmt.Errorf("%w, edit discarded", err)
-	}
-	ed.adopt(w.buf, ni)
-	return MoveInfo{NewExtents: 1, UnitsTouched: img.diffUnits(before, ed.data)}, nil
+	ed.batch.moved(e.Path, full)
+	return MoveInfo{NewExtents: 1, UnitsTouched: units}, nil
 }
 
 // sameMoved checks b is a with subtree from re-rooted at to.
@@ -152,7 +148,11 @@ func sameMoved(a, b *Image, from, to string, dirent ExtPtr) error {
 	for i := range b.Entries {
 		byPath[b.Entries[i].Path] = &b.Entries[i]
 	}
-	if len(a.Entries) != len(b.Entries) || !sameEntry(&a.Root, &b.Root) {
+	ra, rb := a.Root, b.Root
+	if sameFirst(&ra, &rb) {
+		rb.First = ra.First
+	}
+	if len(a.Entries) != len(b.Entries) || !sameEntry(&ra, &rb) {
 		return fmt.Errorf("entry set changed")
 	}
 	parent := func(img *Image, e *Entry) string {
@@ -173,7 +173,7 @@ func sameMoved(a, b *Image, from, to string, dirent ExtPtr) error {
 		}
 		same := x.Kind == y.Kind && x.Mode == y.Mode && x.UID == y.UID && x.GID == y.GID &&
 			x.Mtime == y.Mtime && x.Ctime == y.Ctime && x.Moves == y.Moves && x.Size == y.Size &&
-			x.First == y.First && x.Target == y.Target && x.Compressed == y.Compressed &&
+			sameFirst(x, y) && x.Target == y.Target && x.Compressed == y.Compressed &&
 			slices.Equal(x.Extents, y.Extents) && wantParent == parent(b, y)
 		if x.Path == from {
 			same = same && y.Dirent == dirent && y.Current == dirent && string(y.RawName) == to[strings.LastIndexByte("/"+to, '/'):]
@@ -192,6 +192,11 @@ func sameMoved(a, b *Image, from, to string, dirent ExtPtr) error {
 		}
 	}
 	return nil
+}
+
+// sameFirst allows only an erased directory `first` to be programmed.
+func sameFirst(x, y *Entry) bool {
+	return x.First == y.First || x.Kind == KindDir && x.First.IsNull()
 }
 
 // compactThenMove compacts, then moves; all or nothing.

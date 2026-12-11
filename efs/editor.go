@@ -26,6 +26,7 @@ type Editor struct {
 	data  []byte
 	img   *Image
 	dirty bool
+	batch *batchState // set inside Batch
 }
 
 // OpenEditor parses a private copy of data.
@@ -102,6 +103,16 @@ func (ed *Editor) ReplaceSameSize(path string, content []byte) error {
 	}
 	if err := img.checkWritable(e); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
+	}
+	if ed.batch != nil {
+		// Text only: the parsed view stays valid.
+		pos := 0
+		for _, x := range e.Extents {
+			pos += copy(ed.data[x.Offset:x.Offset+x.Size], content[pos:])
+		}
+		ed.dirty = true
+		ed.batch.replaced(ed, e.Path, content)
+		return nil
 	}
 	buf := slices.Clone(ed.data)
 	pos := 0

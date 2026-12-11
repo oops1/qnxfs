@@ -122,16 +122,128 @@ func (img *Image) anyChain(first ExtPtr) ([]chainExt, error) {
 	return out, nil
 }
 
-// hdrw writes headers into a copy of the image.
+// hdrw writes into a copy of the image, or in place in a batch.
 type hdrw struct {
-	img *Image
-	buf []byte
+	img     *Image
+	buf     []byte
+	old     []byte         // pre-edit bytes when buf is a copy
+	undo    map[int][]byte // pre-edit units when writing in place
+	touched map[int]bool
+}
+
+// writer starts an edit of the current image.
+func (ed *Editor) writer() *hdrw {
+	w := &hdrw{img: ed.img, touched: map[int]bool{}}
+	if ed.batch != nil {
+		w.buf, w.undo = ed.data, map[int][]byte{}
+	} else {
+		w.buf, w.old = slices.Clone(ed.data), ed.data
+	}
+	return w
+}
+
+// mark registers unit ui before it is written.
+func (w *hdrw) mark(ui int) {
+	if w.touched[ui] {
+		return
+	}
+	w.touched[ui] = true
+	if w.undo != nil {
+		u := &w.img.Units[ui]
+		w.undo[ui] = slices.Clone(w.buf[u.Offset : u.Offset+u.Size])
+	}
+}
+
+// orig returns the pre-edit bytes of unit ui.
+func (w *hdrw) orig(ui int) []byte {
+	u := &w.img.Units[ui]
+	if b, ok := w.undo[ui]; ok {
+		return b
+	}
+	if w.old != nil {
+		return w.old[u.Offset : u.Offset+u.Size]
+	}
+	return w.buf[u.Offset : u.Offset+u.Size]
+}
+
+// changed lists touched units whose bytes differ, ascending.
+func (w *hdrw) changed() []int {
+	var out []int
+	for ui := range w.touched {
+		u := &w.img.Units[ui]
+		if !bytes.Equal(w.orig(ui), w.buf[u.Offset:u.Offset+u.Size]) {
+			out = append(out, ui)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// onlyCleared checks that no bit went from 0 to 1.
+func (w *hdrw) onlyCleared() error {
+	for ui := range w.touched {
+		u := &w.img.Units[ui]
+		a, b := w.orig(ui), w.buf[u.Offset:u.Offset+u.Size]
+		for i := range a {
+			if b[i]&^a[i] != 0 {
+				return fmt.Errorf("byte %#x: bits set, not only cleared", u.Offset+i)
+			}
+		}
+	}
+	return nil
+}
+
+// abort undoes in-place writes of an unfinished edit.
+func (w *hdrw) abort() {
+	for ui, b := range w.undo {
+		copy(w.buf[w.img.Units[ui].Offset:], b)
+	}
+	w.undo = nil
 }
 
 func (w *hdrw) head(ui, hi int) []byte {
+	w.mark(ui)
 	u := &w.img.Units[ui]
 	off := u.Offset + u.Size - HeadSize*(hi+1)
 	return w.buf[off : off+HeadSize]
+}
+
+// checkFirst runs Check before an edit, once per batch.
+func (ed *Editor) checkFirst() error {
+	if ed.batch != nil {
+		return nil
+	}
+	if err := ed.img.Check(); err != nil {
+		return fmt.Errorf("before edit: %w", err)
+	}
+	return nil
+}
+
+// finish verifies and adopts w; a batch defers verification.
+func (ed *Editor) finish(w *hdrw, verify func(ni *Image) error) error {
+	var ni *Image
+	var err error
+	if ed.batch != nil {
+		ni, err = ed.img.reparse(w.buf, w.touched)
+	} else {
+		ni, err = Parse(w.buf)
+	}
+	if err != nil {
+		return fmt.Errorf("re-parse failed, edit discarded: %w", err)
+	}
+	if ed.batch == nil {
+		if err := ni.Check(); err != nil {
+			return fmt.Errorf("%w, edit discarded", err)
+		}
+		if verify != nil {
+			if err := verify(ni); err != nil {
+				return fmt.Errorf("%w, edit discarded", err)
+			}
+		}
+	}
+	ed.adopt(w.buf, ni)
+	w.undo = nil
+	return nil
 }
 
 // flags clears then sets status bits in all copies.
@@ -225,6 +337,7 @@ func (w *hdrw) writeSlots(slots []slot, content []byte) {
 	o := w.img.Endian.order()
 	for i, s := range slots {
 		u := &w.img.Units[s.ui]
+		w.mark(s.ui)
 		copy(w.buf[u.Offset+s.off:], content[:s.n])
 		content = content[s.n:]
 		if s.idx == len(u.Heads) {
@@ -306,8 +419,8 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 		info.UnitsTouched = img.diffUnits(old, ed.data)
 		return info, nil
 	}
-	if err := img.Check(); err != nil {
-		return ReplaceInfo{}, fmt.Errorf("before edit: %w", err)
+	if err := ed.checkFirst(); err != nil {
+		return ReplaceInfo{}, err
 	}
 	chain, err := img.plainChain(e.First)
 	if err != nil {
@@ -334,7 +447,8 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 			return ReplaceInfo{}, fmt.Errorf("%w: %s needs %d more bytes, %d free, %d reclaimable", ErrNoSpace, path, need, free, rec)
 		}
 	}
-	w := &hdrw{img, slices.Clone(ed.data)}
+	w := ed.writer()
+	defer w.abort()
 	rem := content
 	last := -1
 	for i, c := range chain {
@@ -345,6 +459,7 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 		}
 		u := &img.Units[c.ui]
 		base := u.Offset + c.h.TextOffset
+		w.mark(c.ui)
 		n := min(c.h.TextSize, len(rem))
 		copy(w.buf[base:], rem[:n])
 		rem = rem[n:]
@@ -370,7 +485,8 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 	} else if last >= 0 && last < len(chain)-1 {
 		w.setNext(w.head(chain[last].ui, chain[last].h.Index), ExtPtr{nullLogical, nullLogical})
 	}
-	err = ed.commit(w.buf, nil, map[string]bool{e.Path: true}, nil, func(ni *Image) error {
+	units := w.changed()
+	err = ed.commit(w, nil, map[string]bool{e.Path: true}, nil, func(ni *Image) error {
 		ne, _ := lookup(ni, e.Path)
 		got, err := ni.ReadFileRaw(ne)
 		if err != nil || !bytes.Equal(got, content) {
@@ -384,7 +500,8 @@ func (ed *Editor) replace(path string, content []byte, mayCompact bool) (Replace
 	if err != nil {
 		return ReplaceInfo{}, fmt.Errorf("%s: %w", path, err)
 	}
-	info.UnitsTouched = img.diffUnits(img.data, ed.data)
+	ed.batch.replaced(ed, e.Path, plain)
+	info.UnitsTouched = units
 	return info, nil
 }
 
@@ -414,6 +531,7 @@ func (w *hdrw) setFirst(e *Entry, p ExtPtr) error {
 		return fmt.Errorf("%w: dirent of %s", ErrUnsupportedLayout, e.Path)
 	}
 	o := w.img.Endian.order()
+	w.mark(ui)
 	t := w.buf[w.img.Units[ui].Offset+h.TextOffset:]
 	o.PutUint16(t[4:], p.Logical)
 	o.PutUint16(t[6:], p.Index)
@@ -444,8 +562,8 @@ func (ed *Editor) remove(path string, tree bool) (int, error) {
 	if e == &img.Root {
 		return 0, fmt.Errorf("%w: cannot delete the root", ErrUnsupportedLayout)
 	}
-	if err := img.Check(); err != nil {
-		return 0, fmt.Errorf("before edit: %w", err)
+	if err := ed.checkFirst(); err != nil {
+		return 0, err
 	}
 	gone := map[string]bool{e.Path: true}
 	for i := range img.Entries {
@@ -456,7 +574,8 @@ func (ed *Editor) remove(path string, tree bool) (int, error) {
 			gone[p] = true
 		}
 	}
-	w := &hdrw{img, slices.Clone(ed.data)}
+	w := ed.writer()
+	defer w.abort()
 	for i := range img.Entries {
 		x := &img.Entries[i]
 		if !gone[x.Path] {
@@ -478,31 +597,24 @@ func (ed *Editor) remove(path string, tree bool) (int, error) {
 			}
 		}
 	}
-	if err := ed.commit(w.buf, gone, nil, nil, nil); err != nil {
+	if err := ed.commit(w, gone, nil, nil, nil); err != nil {
 		return 0, fmt.Errorf("%s: %w", path, err)
 	}
+	ed.batch.removed(e.Path)
 	return len(gone), nil
 }
 
-// commit re-parses buf, checks it and compares the tree.
-func (ed *Editor) commit(buf []byte, gone, changed, added map[string]bool, extra func(*Image) error) error {
-	ni, err := Parse(buf)
-	if err != nil {
-		return fmt.Errorf("re-parse failed, edit discarded: %w", err)
-	}
-	if err := ni.Check(); err != nil {
-		return fmt.Errorf("%w, edit discarded", err)
-	}
-	if err := sameTree(ed.img, ni, gone, changed, added); err != nil {
-		return fmt.Errorf("%w, edit discarded", err)
-	}
-	if extra != nil {
-		if err := extra(ni); err != nil {
-			return fmt.Errorf("%w, edit discarded", err)
+// commit re-parses w, checks it and compares the tree.
+func (ed *Editor) commit(w *hdrw, gone, changed, added map[string]bool, extra func(*Image) error) error {
+	return ed.finish(w, func(ni *Image) error {
+		if err := sameTree(ed.img, ni, gone, changed, added); err != nil {
+			return err
 		}
-	}
-	ed.adopt(buf, ni)
-	return nil
+		if extra != nil {
+			return extra(ni)
+		}
+		return nil
+	})
 }
 
 // sameTree compares trees, skipping gone, added and content of changed.

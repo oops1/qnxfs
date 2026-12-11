@@ -322,6 +322,7 @@ func (w *hdrw) writeNew(exts []newExt) {
 	}
 	for _, x := range exts {
 		u := &w.img.Units[x.s.ui]
+		w.mark(x.s.ui)
 		copy(w.buf[u.Offset+x.s.off:], x.text)
 		hb := w.head(x.s.ui, x.s.idx)
 		for k := range hb {
@@ -367,8 +368,8 @@ func (ed *Editor) add(path string, kind Kind, data []byte, a *NewAttrs, mayCompa
 			return AddInfo{}, fmt.Errorf("%w: /%s", ErrExists, full)
 		}
 	}
-	if err := img.Check(); err != nil {
-		return AddInfo{}, fmt.Errorf("before edit: %w", err)
+	if err := ed.checkFirst(); err != nil {
+		return AddInfo{}, err
 	}
 	attr := img.attrs(parent, pidx, kind, a)
 	var info AddInfo
@@ -424,11 +425,13 @@ func (ed *Editor) add(path string, kind Kind, data []byte, a *NewAttrs, mayCompa
 		exts = append(exts, newExt{s: s, typ: typ, text: rest[:s.n], next: next})
 		rest = rest[s.n:]
 	}
-	w := &hdrw{img, slices.Clone(ed.data)}
+	w := ed.writer()
+	defer w.abort()
 	w.writeNew(exts)
 	changed := map[string]bool{}
 	if lp.first {
 		ui, h, _ := img.resolve(parent.Current)
+		w.mark(ui)
 		t := w.buf[img.Units[ui].Offset+h.TextOffset:]
 		o := img.Endian.order()
 		o.PutUint16(t[4:], dirent.Logical)
@@ -438,12 +441,10 @@ func (ed *Editor) add(path string, kind Kind, data []byte, a *NewAttrs, mayCompa
 		ui, h, _ := img.resolve(lp.tail)
 		w.setNext(w.head(ui, h.Index), dirent)
 	}
-	old := ed.data
-	err = ed.commit(w.buf, nil, changed, map[string]bool{full: true}, func(ni *Image) error {
-		for i := range w.buf {
-			if w.buf[i]&^old[i] != 0 {
-				return fmt.Errorf("byte %#x: bits set, not only cleared", i)
-			}
+	units := w.changed()
+	err = ed.commit(w, nil, changed, map[string]bool{full: true}, func(ni *Image) error {
+		if err := w.onlyCleared(); err != nil {
+			return err
 		}
 		ne, _ := lookup(ni, full)
 		if ne.Kind != kind || ne.Mode != attr.Mode || ne.UID != attr.UID || ne.GID != attr.GID ||
@@ -464,8 +465,9 @@ func (ed *Editor) add(path string, kind Kind, data []byte, a *NewAttrs, mayCompa
 	if err != nil {
 		return AddInfo{}, fmt.Errorf("/%s: %w", full, err)
 	}
+	ed.batch.added(full, kind, attr, data)
 	info.NewExtents = len(exts)
-	info.UnitsTouched = img.diffUnits(old, ed.data)
+	info.UnitsTouched = units
 	return info, nil
 }
 
