@@ -47,7 +47,7 @@ func TestEFSMoveDocument(t *testing.T) {
 			hasECC := d.efs.HasECC
 			want := snapshot(t, d)
 			// тот же путь: ничего не меняется
-			if _, err := d.MoveEFS(d.Tree.Find("etc/hosts"), "etc/hosts"); err != nil || d.Dirty() {
+			if _, err := d.MoveEntry(d.Tree.Find("etc/hosts"), "etc/hosts"); err != nil || d.Dirty() {
 				t.Errorf("тот же путь: %v, dirty=%v", err, d.Dirty())
 			}
 			steps := []struct{ from, to string }{
@@ -58,7 +58,7 @@ func TestEFSMoveDocument(t *testing.T) {
 				{"etc", "bin/etc"},
 			}
 			for _, s := range steps {
-				if _, err := d.MoveEFS(d.Tree.Find(s.from), s.to); err != nil {
+				if _, err := d.MoveEntry(d.Tree.Find(s.from), s.to); err != nil {
 					t.Fatalf("%s → %s: %v", s.from, s.to, err)
 				}
 				want = moved(want, s.from, s.to)
@@ -80,7 +80,7 @@ func TestEFSMoveDocument(t *testing.T) {
 				{"bin", "bin/etc/bin", efs.ErrInvalidMove},
 				{"tmp", "tmp", nil},
 			} {
-				if _, err := d.MoveEFS(d.Tree.Find(c.from), c.to); !errors.Is(err, c.want) && !(c.want == nil && err == nil) {
+				if _, err := d.MoveEntry(d.Tree.Find(c.from), c.to); !errors.Is(err, c.want) && !(c.want == nil && err == nil) {
 					t.Errorf("%s → %s: %v, ждали %v", c.from, c.to, err, c.want)
 				}
 			}
@@ -166,13 +166,8 @@ func TestMoveDisabled(t *testing.T) {
 	if err := a.OpenDemo(); err != nil {
 		t.Fatal(err)
 	}
-	if a.allowed("rename") || a.allowed("move") || a.tree.Tree.CanUserDragNodes {
-		t.Error("IFS: перенос доступен")
-	}
-	a.cmdRename()
-	eng.CloseModal(nil)
-	if a.msgLbl.Text() != Tf("add.off", T("add.onlyEFS")) {
-		t.Errorf("IFS: %q", a.msgLbl.Text())
+	if !a.allowed("rename") || !a.allowed("move") || !a.tree.Tree.CanUserDragNodes {
+		t.Error("IFS: перенос недоступен")
 	}
 	data := DemoEFS()
 	data[1<<efsPow2-efs.HeadSize+12] ^= 0xff
@@ -181,7 +176,7 @@ func TestMoveDisabled(t *testing.T) {
 	if a.allowed("move") || a.tree.Tree.CanUserDragNodes {
 		t.Error("EFS только для чтения: перенос доступен")
 	}
-	if _, err := d.MoveEFS(d.Tree.Find("etc/hosts"), "etc/x"); err == nil {
+	if _, err := d.MoveEntry(d.Tree.Find("etc/hosts"), "etc/x"); err == nil {
 		t.Error("перенос в образе только для чтения")
 	}
 	a2, _, _ := newEFSApp(t)
@@ -194,7 +189,7 @@ func TestMoveDisabled(t *testing.T) {
 func TestEFSMoveIntoEmptyDir(t *testing.T) {
 	d := openDemoEFS(t)
 	want := snapshot(t, d)
-	if _, err := d.MoveEFS(d.Tree.Find("etc/hosts"), "tmp/hosts"); err != nil {
+	if _, err := d.MoveEntry(d.Tree.Find("etc/hosts"), "tmp/hosts"); err != nil {
 		t.Fatal(err)
 	}
 	if !d.Dirty() || d.efsCheck != nil {

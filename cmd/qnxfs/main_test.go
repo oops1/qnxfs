@@ -453,3 +453,72 @@ func mustParse(t *testing.T, p string) *qnxifs.Image {
 	}
 	return img
 }
+
+func TestCLIIFSAddMkdirMv(t *testing.T) {
+	dir, image := testImage(t)
+	local := filepath.Join(dir, "local.sh")
+	if err := os.WriteFile(local, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errs, code := runCLI(t, "add", "-z", image, "x", local); code != 2 || !strings.Contains(errs, "EFS images only") {
+		t.Fatalf("-z: %d %s", code, errs)
+	}
+	out2(t, "mkdir", "-no-backup", "-mode", "0700", image, "new")
+	if out, _, code := runCLI(t, "mkdir", image, "a/b"); code != 1 || out != "" {
+		t.Fatalf("mkdir without -p: %d", code)
+	}
+	out2(t, "mkdir", "-no-backup", "-p", image, "a/b")
+	if out := out2(t, "add", "-no-backup", "-uid", "5", image, "new/run.sh", local); !strings.Contains(out, "added /new/run.sh (10 bytes") {
+		t.Fatalf("add: %q", out)
+	}
+	if _, errs, code := runCLI(t, "add", image, "new/run.sh", local); code != 1 || !strings.Contains(errs, "exists") {
+		t.Fatalf("duplicate add: %d %s", code, errs)
+	}
+	tree := filepath.Join(dir, "tree")
+	if err := os.MkdirAll(filepath.Join(tree, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "sub", "f"), []byte("f"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out2(t, "add", "-no-backup", "-r", image, "etc", tree)
+	out2(t, "mv", "-no-backup", image, "new/run.sh", "bin")
+	out2(t, "mv", "-no-backup", image, "etc/sub", "/s2")
+	img, err := qnxifs.ParseImagefs(mustRead(t, image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"new": true, "a/b": true, "bin/run.sh": true, "s2/f": true, "bin/hello": true}
+	for _, e := range img.Entries {
+		delete(want, e.Path)
+		if e.Path == "new" && e.Mode != 0o040700 || e.Path == "bin/run.sh" && e.UID != 5 {
+			t.Fatalf("%s: mode %o uid %d", e.Path, e.Mode, e.UID)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing %v", want)
+	}
+	if c, ok := img.ImageChecksum(); !ok || !c.Valid() {
+		t.Fatal("checksum")
+	}
+	if _, errs, code := runCLI(t, "mv", image, "bin", "bin/x"); code != 1 || !strings.Contains(errs, "into itself") {
+		t.Fatalf("mv into itself: %d %s", code, errs)
+	}
+}
+
+func TestCLIIFSAddSecondImage(t *testing.T) {
+	dir, image, data, second := multiImage(t)
+	local := filepath.Join(dir, "f")
+	if err := os.WriteFile(local, []byte("new file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out2(t, "add", "-no-backup", "-image", "1", image, "etc/new", local)
+	out2(t, "mv", "-no-backup", "-image", "1", image, "etc/hosts", "hosts")
+	got := mustRead(t, image)
+	if len(got) != len(data) || !bytes.Equal(got[second:], data[second:]) {
+		t.Fatal("second image changed")
+	}
+	if cat := out2(t, "cat", image, "etc/new"); cat != "new file" {
+		t.Fatalf("cat %q", cat)
+	}
+}

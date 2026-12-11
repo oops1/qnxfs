@@ -53,11 +53,11 @@ func TestEFSAddDocument(t *testing.T) {
 				t.Fatalf("%v %v", err, d.eedErr)
 			}
 			hasECC := d.efs.HasECC
-			res, err := d.AddEFS("etc", []AddItem{{Rel: "new", Kind: efs.KindDir}}, AddOptions{}, nil)
+			res, err := d.AddEntries("etc", []AddItem{{Rel: "new", Kind: efs.KindDir}}, AddOptions{}, nil)
 			if err != nil || res.Dirs != 1 || d.Tree.Find("etc/new") == nil || !d.Dirty() {
 				t.Fatalf("папка: %+v %v", res, err)
 			}
-			res, err = d.AddEFS("etc/new", []AddItem{
+			res, err = d.AddEntries("etc/new", []AddItem{
 				{Rel: "a.txt", Kind: efs.KindFile, Data: []byte("привет\n")},
 				{Rel: "link", Kind: efs.KindSymlink, Target: "a.txt"},
 			}, AddOptions{}, nil)
@@ -75,7 +75,7 @@ func TestEFSAddDocument(t *testing.T) {
 				t.Fatalf("локальное дерево: %d %d %v", len(items), skipped, err)
 			}
 			free := d.efsFree
-			res, err = d.AddEFS("", items, AddOptions{}, nil)
+			res, err = d.AddEntries("", items, AddOptions{}, nil)
 			if err != nil || res.Files != 4 || res.Dirs != 3 || res.FreeBefore != free || res.FreeAfter >= free {
 				t.Fatalf("дерево: %+v %v", res, err)
 			}
@@ -116,7 +116,7 @@ func TestEFSAddNamesAndExists(t *testing.T) {
 	}
 	d := openDemoEFS(t)
 	snap := d.eed.Bytes()
-	if _, err := d.AddEFS("etc", []AddItem{{Rel: "a", Kind: efs.KindFile, Data: []byte("1")}, {Rel: "..", Kind: efs.KindDir}}, AddOptions{}, nil); !errors.Is(err, efs.ErrBadName) {
+	if _, err := d.AddEntries("etc", []AddItem{{Rel: "a", Kind: efs.KindFile, Data: []byte("1")}, {Rel: "..", Kind: efs.KindDir}}, AddOptions{}, nil); !errors.Is(err, efs.ErrBadName) {
 		t.Errorf("..: %v", err)
 	}
 	if !bytes.Equal(d.eed.Bytes(), snap) || d.Dirty() || d.Tree.Find("etc/a") != nil {
@@ -131,15 +131,15 @@ func TestEFSAddNamesAndExists(t *testing.T) {
 		t.Error("файл поверх каталога")
 	}
 	var ae *AddError
-	if _, err := d.AddEFS("etc", items, AddOptions{}, nil); !errors.Is(err, efs.ErrExists) || !errors.As(err, &ae) || ae.Item != "etc/hosts" || !bytes.Equal(d.eed.Bytes(), snap) {
+	if _, err := d.AddEntries("etc", items, AddOptions{}, nil); !errors.Is(err, efs.ErrExists) || !errors.As(err, &ae) || ae.Item != "etc/hosts" || !bytes.Equal(d.eed.Bytes(), snap) {
 		t.Errorf("существует: %v", err)
 	}
 	old, _ := d.ReadFile(d.Tree.Find("etc/hosts"))
-	res, err := d.AddEFS("etc", items, AddOptions{Skip: true}, nil)
+	res, err := d.AddEntries("etc", items, AddOptions{Skip: true}, nil)
 	if b, _ := d.ReadFile(d.Tree.Find("etc/hosts")); err != nil || res.Skipped != 1 || res.Files != 1 || !bytes.Equal(b, old) {
 		t.Errorf("пропуск: %+v %v", res, err)
 	}
-	res, err = d.AddEFS("etc", items[:1], AddOptions{Replace: true}, nil)
+	res, err = d.AddEntries("etc", items[:1], AddOptions{Replace: true}, nil)
 	if b, _ := d.ReadFile(d.Tree.Find("etc/hosts")); err != nil || res.Replaced != 1 || string(b) != "10.0.0.1 x\n" {
 		t.Errorf("замена: %+v %v", res, err)
 	}
@@ -154,7 +154,7 @@ func TestEFSAddRollbackNoSpace(t *testing.T) {
 		{Rel: "x/a", Kind: efs.KindFile, Data: []byte("a")},
 		{Rel: "x/big", Kind: efs.KindFile, Data: big},
 	}
-	_, err := d.AddEFS("", items, AddOptions{}, nil)
+	_, err := d.AddEntries("", items, AddOptions{}, nil)
 	var ae *AddError
 	if !errors.Is(err, efs.ErrNoSpace) || !errors.As(err, &ae) || ae.Item != "x/big" {
 		t.Fatalf("ждали ErrNoSpace на x/big: %v", err)
@@ -228,17 +228,12 @@ func TestAddDisabled(t *testing.T) {
 	if err := a.OpenDemo(); err != nil {
 		t.Fatal(err)
 	}
-	if a.allowed("add") || a.addWhyNot() != T("add.onlyEFS") {
-		t.Error("IFS: добавление доступно")
-	}
-	a.cmdNewFolder()
-	eng.CloseModal(nil)
-	if a.msgLbl.Text() != Tf("add.off", T("add.onlyEFS")) {
-		t.Errorf("IFS: %q", a.msgLbl.Text())
+	if !a.allowed("add") || a.addWhyNot() != "" {
+		t.Error("IFS: добавление недоступно")
 	}
 	for _, it := range a.tbItems {
-		if it.icon == "add" && it.btn.IsEnabled() {
-			t.Error("кнопка «Добавить» доступна для IFS")
+		if it.icon == "add" && !it.btn.IsEnabled() {
+			t.Error("кнопка «Добавить» недоступна для IFS")
 		}
 	}
 	data := DemoEFS()
@@ -251,7 +246,7 @@ func TestAddDisabled(t *testing.T) {
 	if a.allowed("add") || a.addWhyNot() != T("efs.compactRO") {
 		t.Error("EFS только для чтения: добавление доступно")
 	}
-	if _, err := d.AddEFS("", []AddItem{{Rel: "x", Kind: efs.KindDir}}, AddOptions{}, nil); err == nil {
+	if _, err := d.AddEntries("", []AddItem{{Rel: "x", Kind: efs.KindDir}}, AddOptions{}, nil); err == nil {
 		t.Error("добавлено в образ только для чтения")
 	}
 }

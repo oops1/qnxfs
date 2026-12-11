@@ -25,9 +25,9 @@ const usage = `usage:
   qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] IMAGE PATH FILE
   qnxfs             [-image N] mark    [-image N] [-o OUT] [-no-backup] [-kind K] [-version N] [-raw W] IMAGE
   qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
-  qnxfs [-format F]            add     [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-r] IMAGE DEST LOCAL
-  qnxfs [-format F]            mkdir   [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
-  qnxfs [-format F]            mv      [-o OUT] [-no-backup] IMAGE SRC DST
+  qnxfs [-format F] [-image N] add     [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-r] IMAGE DEST LOCAL
+  qnxfs [-format F] [-image N] mkdir   [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
+  qnxfs [-format F] [-image N] mv      [-image N] [-o OUT] [-no-backup] IMAGE SRC DST
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
 filesystems are detected by content, anything else is read as IFS).
@@ -38,13 +38,15 @@ EFS edits keep the file length: replace refills the file's extents
 and appends new ones in free unit space (UCL-compressed files are
 recompressed, LZO ones stored uncompressed); rm marks extents deleted.
 compact (EFS only) repacks units to regain that space; replace and add
-compact by themselves when needed. add and mkdir (EFS only) create
-entries: add copies LOCAL (a file, or with -r a directory tree) to
-DEST with the local modification time; -z stores files UCL-compressed;
+compact by themselves when needed. add and mkdir create entries: add
+copies LOCAL (a file, or with -r a directory tree) to DEST with the
+local modification time; -z (EFS only) stores files UCL-compressed;
 -mode, -uid and -gid default to the siblings' mode and the parent's
-owner; mkdir -p creates missing parents. mv (EFS only) renames or moves
-an entry with its subtree; a DST that is a directory receives SRC under
-its own name, like mv.
+owner; mkdir -p creates missing parents. mv renames or moves an entry
+with its subtree; a DST that is a directory receives SRC under its own
+name, like mv. In IFS images new data is appended, the dirent table
+grows in place or moves to the image end, files are stored as given
+(no ELF processing) and boot scripts are not updated.
 mark (IFS only) prints the image mark kept by some boot loaders in the
 startup header; -kind application|emergency|none, -version N or -raw W
 (whole word) set it. Only the mark and the checksum words change.

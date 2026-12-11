@@ -70,14 +70,6 @@ func TestEFSAdd(t *testing.T) {
 	if !strings.Contains(info, "consistency:      ok") {
 		t.Fatalf("info:\n%s", info)
 	}
-
-	_, ifsImage := testImage(t)
-	if _, errs, code := runCLI(t, "mkdir", ifsImage, "x"); code != 1 || !strings.Contains(errs, "EFS images only") {
-		t.Fatalf("IFS: %d %s", code, errs)
-	}
-	if _, errs, code := runCLI(t, "add", ifsImage, "x", local); code != 1 || !strings.Contains(errs, "EFS images only") {
-		t.Fatalf("IFS add: %d %s", code, errs)
-	}
 }
 
 func TestEFSMv(t *testing.T) {
@@ -113,9 +105,5 @@ func TestEFSMv(t *testing.T) {
 	}
 	if info, _, _ := runCLI(t, "info", out); !strings.Contains(info, "consistency:      ok") {
 		t.Fatalf("info:\n%s", info)
-	}
-	_, ifsImage := testImage(t)
-	if _, errs, code := runCLI(t, "mv", ifsImage, "a", "b"); code != 1 || !strings.Contains(errs, "EFS images only") {
-		t.Fatalf("IFS: %d %s", code, errs)
 	}
 }

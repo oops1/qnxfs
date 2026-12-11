@@ -285,6 +285,46 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 		}
 		steps = append(steps[:11], append(marks, steps[11:]...)...)
 	}
+	if !a.isEFS() && a.addWhyNot() == "" {
+		type step = struct {
+			name string
+			do   func() error
+		}
+		edits := []step{
+			{"8f-ifs-added.png", func() error {
+				closeModal()
+				dir := a.doc.Tree.Find("etc")
+				if dir == nil {
+					return nil
+				}
+				a.showDir(dir, "")
+				a.addItems(dir, []AddItem{
+					{Rel: "conf.d", Kind: efs.KindDir},
+					{Rel: "conf.d/net.conf", Kind: efs.KindFile, Data: []byte("ip=10.0.0.2\n")},
+					{Rel: "banner", Kind: efs.KindFile, Data: []byte("Добро пожаловать\n")},
+				}, AddOptions{}, 0)
+				return nil
+			}},
+			{"8i-ifs-rename.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("etc/banner"); n != nil {
+					a.showDir(n.Parent, n.Path)
+					a.renameNode(n)
+				}
+				return nil
+			}},
+			{"8k-ifs-moved.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("etc/banner"); n != nil {
+					a.ifsMoveWarned, a.moveChecked = true, true
+					a.doMove(n, "bin/banner", true)
+					a.moveChecked = false
+				}
+				return nil
+			}},
+		}
+		steps = append(steps[:8], append(edits, steps[8:]...)...)
+	}
 	if a.isEFS() {
 		type step = struct {
 			name string
