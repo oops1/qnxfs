@@ -14,6 +14,11 @@ type Config struct {
 	Lang   string `json:"lang,omitempty"`  // ru, en
 	Width  int    `json:"width,omitempty"`
 	Height int    `json:"height,omitempty"`
+
+	LastImageDir   string   `json:"lastImageDir,omitempty"`
+	LastExtractDir string   `json:"lastExtractDir,omitempty"`
+	LastReplaceDir string   `json:"lastReplaceDir,omitempty"`
+	Recent         []string `json:"recent,omitempty"`
 }
 
 // ConfigDir — каталог настроек приложения.

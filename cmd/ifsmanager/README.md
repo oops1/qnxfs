@@ -10,14 +10,16 @@ A file manager for QNX IFS and EFS images built on [headless-gui](https://github
 
 ## Features
 
-- Two panes: directory tree and entry list, with icons by file kind: program, library, script, text, boot file, link, device.
+- Two panes: directory tree and entry list, with icons by file kind: program, library, script, text, boot file, link, device. Above the list a path bar with clickable segments; permissions, offsets and inodes are set in a monospace font.
+- Without an open image a start screen offers "Open image…" and the recent files; the "Open" button has a drop-down with the same list. On a narrow window the toolbar hides the captions of secondary buttons (the tooltips stay).
 - File viewer (text or hex dump), extraction of one file or of the whole tree.
 - Replace the content of a file and delete entries, including whole directories. Drop a file onto a list row to replace its content.
 - Files with several boot images: pick the image in the pane or in the "Image" menu. Edits made in different images are saved together.
 - Free space before the next image is shown in the status bar. If an edit does not fit, the application warns immediately and saving is refused.
 - "Image properties": startup and imagefs headers, checksums, list of the images in the file.
 - "File properties": type, inode with and without flag bits, recognized content (ELF: bitness, architecture, kind; script: the `#!` line).
-- EFS images (QNX flash filesystem) open read-only: tree, viewer, extraction, properties. Compressed files (inflator format, LZO or UCL) are decompressed for viewing and extraction. Save, replace and delete are not available for EFS.
+- EFS images (QNX flash filesystem): tree, viewer, extraction, properties. Compressed files (inflator format, LZO or UCL) are decompressed for viewing and extraction.
+- EFS editing is limited to replacing a regular uncompressed file with a file of exactly the same size: only the content bytes are rewritten, the filesystem structure is untouched (extent headers carry an ECC field that is not understood, so they are never changed). Sizes are compared before anything is written; if a chosen text file is shorter, the application offers to pad it with spaces (keeping a final newline). Before the first EFS replace in a run a warning is shown: the result is not verified on real hardware. Save / Save as become available after an edit and keep a one-time `.bak` like IFS. Deleting entries is not available for EFS.
 - For EFS the list shows the extent count and the first extent "unit:index" instead of offset and inode; compressed files are marked "compressed" in the type. EFS "Image properties": boot record, erase unit summary (data, spare, erased, erase counters), used and free space, extents, skipped entries. EFS "File properties": ctime, stored and uncompressed size, compression kind, extents.
 - Themes: system, light, dark. The system theme follows the Windows setting live.
 - Languages: Russian and English, switched without restart ("View -> Language").
@@ -25,7 +27,7 @@ A file manager for QNX IFS and EFS images built on [headless-gui](https://github
 ## Running
 
 ```
-ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-image N] [-log-level L] [-shot DIR] [image]
+ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-image N] [-log-level L] [-shot DIR] [-shot-size WxH] [image]
 ```
 
 | Flag | Meaning |
@@ -35,7 +37,8 @@ ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-ima
 | `-format` | image format: `auto` (default: EFS is recognized by its signature, otherwise IFS), `ifs`, `efs` |
 | `-image N` | which image to open in a multi-image file (1-based) |
 | `-log-level` | `debug`, `info`, `warn`, `error` |
-| `-shot DIR` | render frames to PNG without a window and exit (without a file: on a demo image; with `-format efs`: on a demo EFS image) |
+| `-shot DIR` | render frames to PNG without a window and exit (without a file: on a demo image; with `-format efs`: on a demo EFS image); the two demo images for the start screen frame are written next to the frames |
+| `-shot-size WxH` | frame size for `-shot`, e.g. `1000x640`; default 1200x760 |
 
 `-lang` and `-theme` apply to one run and are not written to the settings.
 
@@ -48,7 +51,7 @@ ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-ima
 | Enter | open a directory or view a file |
 | Backspace | one level up |
 | Ctrl+E / Ctrl+Shift+E | extract the file / extract everything |
-| Ctrl+R | replace the file content (not for EFS) |
+| Ctrl+R | replace the file content (EFS: same size only) |
 | Del | delete the entry |
 | Alt+Enter | properties of the selected entry |
 | Ctrl+I | image properties |
@@ -58,8 +61,16 @@ ifsmanager [-lang ru|en] [-theme system|light|dark] [-format auto|ifs|efs] [-ima
 The theme and language chosen in the menu and the window size are stored in `os.UserConfigDir()/ifsmanager/config.json`; on Windows this is `%APPDATA%\ifsmanager\config.json`:
 
 ```json
-{ "theme": "dark", "lang": "en", "width": 1280, "height": 800 }
+{
+  "theme": "dark", "lang": "en", "width": 1280, "height": 800,
+  "lastImageDir": "D:\\images", "lastExtractDir": "D:\\out", "lastReplaceDir": "D:\\src",
+  "recent": ["D:\\images\\boot.ifs", "D:\\images\\flash.efs"]
+}
 ```
+
+Every file dialog starts in the folder used last time for its kind: `lastImageDir` (open, save as), `lastExtractDir` (extract file, extract all), `lastReplaceDir` (replace). An empty or no longer existing folder is skipped: then the other two keys are tried, then the folder of the open image, then the dialog default. `recent` holds up to 8 recently opened or saved images (most recent first, without duplicates; on Windows paths compare case-insensitively); "File -> Recent files" shows those that still exist. Opening from the command line or by dropping a file also updates both.
+
+The open dialog filters: "QNX images" (`.ifs`, `.efs`, `.bin`, `.img`, `.raw`, the default), "IFS images", "EFS images", "All files"; extensions match case-insensitively. "Save as" proposes the extension of the open file.
 
 If the program was not started from a terminal, the log is written to `ifsmanager.log` in the same directory. Above 1 MiB the file is renamed to `.old` and the log starts anew. From a terminal, the log and the output of `-h` and `-shot` go to the console.
 

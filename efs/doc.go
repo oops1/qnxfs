@@ -11,4 +11,5 @@
 // blocks) are decompressed transparently by ReadFile.
 //
 // Parsing is read-only and bounded; hostile images yield errors.
+// Editor overwrites file content in place, sizes unchanged.
 package efs

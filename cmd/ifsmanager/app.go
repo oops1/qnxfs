@@ -25,7 +25,7 @@ const appName = "IFS Manager"
 // inoMask снимает флаговые биты inode.
 const inoMask = 0x0fffffff
 
-const rowHeight = 26
+const rowHeight = 28
 
 // Row — строка списка записей.
 type Row struct {
@@ -41,6 +41,7 @@ type tbItem struct {
 	btn             *widget.Button
 	icon, text, tip string
 	edit            bool // правка: недоступна для EFS
+	prio            int  // 0 — подпись всегда, иначе порядок скрытия
 }
 
 // colItem — колонка списка.
@@ -63,11 +64,17 @@ type App struct {
 	tree    *widget.TreeViewWidget
 	grid    *widget.DataGridWidget
 	rows    *datagrid.ObservableCollection
-	pathLbl *widget.Label
+	crumbs  *crumbBar
 	upBtn   *widget.Button
 	msgLbl  *widget.Label
-	infoLbl *widget.Label
+	infoLbl *chipBar
 	mono    string
+	fonts   fontSet
+	textCtx widget.DrawContext // на время рисования таблицы
+	split   *widget.SplitPanel
+	welcome *welcome
+	body    *widget.DockPanel
+	shown   widget.Widget // дерево или экран приветствия
 
 	doc       *Document
 	cur       *Node
@@ -79,9 +86,15 @@ type App struct {
 
 	menu       *widget.MenuBar
 	tb         *widget.ToolBar
+	tbw        *toolBar
+	openMB     *widget.MenuButton
+	tbSeps     int
+	tbLevel    int // уровень уплотнения панели
 	tbItems    []tbItem
 	cols       []colItem
 	imgDD      *widget.Dropdown
+	imgBox     *inset // список образов по центру панели
+	statusRow  *widget.DockPanel
 	imgShown   bool
 	slackLbl   *widget.Label
 	StartImage int // номер образа (с 0) при следующем открытии
@@ -91,6 +104,7 @@ type App struct {
 	cfgPath   string
 	cfg       Config
 	Format    DocFormat // формат при открытии (-format)
+	efsWarned bool      // предупреждение о замене EFS показано
 }
 
 // body — содержимое окна; принимает сброс файлов.
@@ -110,7 +124,8 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	a := &App{eng: eng, log: logger, loc: time.Local, sortKey: "name",
 		treeItems: map[string]*tv.TreeViewItem{}, themeMode: ThemeLight}
 	a.mb = widget.NewMessageBox(eng)
-	a.mono = registerFonts(eng)
+	a.fonts = registerFonts(eng)
+	a.mono = a.fonts.mono
 
 	a.menu = widget.NewMenuBar()
 	a.menu.SetDock(widget.DockTop)
@@ -118,59 +133,54 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 
 	tb := widget.NewToolBar()
 	a.tb = tb
+	a.tbw = &toolBar{ToolBar: tb, a: a}
 	tb.SetDock(widget.DockTop)
-	tb.SetBounds(image.Rect(0, 0, w, 40))
-	tbtn := func(icon, text, tip string, fn func()) {
-		b := widget.NewButton("")
-		b.SetBounds(image.Rect(0, 0, 10, 32))
-		b.IconSize = 16
-		if text == "" {
-			b.IconPos = widget.IconOnly
-		}
-		b.OnClick = fn
-		tb.AddChild(b)
-		edit := icon == "save" || icon == "saveas" || icon == "replace" || icon == "delete"
-		a.tbItems = append(a.tbItems, tbItem{btn: b, icon: icon, text: text, tip: tip, edit: edit})
-	}
-	tbtn(IconFolderOpen, "tb.open", "tip.open", a.cmdOpen)
-	tbtn("save", "tb.save", "tip.save", a.cmdSave)
-	tbtn("saveas", "", "tip.saveAs", a.cmdSaveAs)
-	tb.AddSeparator()
-	tbtn("view", "tb.view", "tip.view", a.cmdView)
-	tbtn("extract", "tb.extract", "tip.extract", a.cmdExtract)
-	tbtn("extractall", "", "tip.extractAll", a.cmdExtractAll)
-	tb.AddSeparator()
-	tbtn("replace", "tb.replace", "tip.replace", a.cmdReplace)
-	tbtn("delete", "tb.delete", "tip.delete", a.cmdDelete)
-	tb.AddSeparator()
-	tbtn("props", "tb.props", "tip.props", a.cmdProperties)
+	tb.Padding, tb.Spacing = 6, 4
+	tb.SetBounds(image.Rect(0, 0, w, tbHeight))
+	sep := func() { tb.AddSeparator(); a.tbSeps++ }
+	a.addOpenTool()
+	a.addTool("save", "tb.save", "tip.save", a.cmdSave, 0, true)
+	a.addTool("saveas", "tb.saveAs", "tip.saveAs", a.cmdSaveAs, 1, true)
+	sep()
+	a.addTool("view", "tb.view", "tip.view", a.cmdView, 2, false)
+	a.addTool("props", "tb.info", "tip.info", a.cmdEntryProperties, 1, false)
+	sep()
+	a.addTool("extract", "tb.extract", "tip.extract", a.cmdExtract, 0, false)
+	a.addTool("extractall", "tb.extractAll", "tip.extractAll", a.cmdExtractAll, 1, false)
+	sep()
+	a.addTool("replace", "tb.replace", "tip.replace", a.cmdReplace, 0, true)
+	a.addTool("delete", "tb.delete", "tip.delete", a.cmdDelete, 2, true)
+	tb.AddStretch()
+	a.addTool("imgprops", "tb.props", "tip.props", a.cmdProperties, 2, false)
 	a.imgDD = widget.NewDropdown()
-	a.imgDD.SetBounds(image.Rect(0, 0, 280, 32))
-	a.imgDD.SetXAMLSize(280, 0) // панель берёт ширину отсюда
+	a.imgDD.SetBounds(image.Rect(0, 0, 260, 32))
+	a.imgDD.SetXAMLSize(260, 0) // панель берёт ширину отсюда
 	a.imgDD.OnChange = func(i int, _ string) { a.switchImage(i) }
+	a.imgBox = newInset(a.imgDD, 0, 8, 0, 8)
 
 	status := widget.NewDockPanel()
 	status.SetBackgroundRole(widget.BackgroundPanel)
 	status.SetDock(widget.DockBottom)
-	status.SetBounds(image.Rect(0, 0, w, 48))
-	a.infoLbl = widget.NewLabel("", widget.CurrentTheme().LabelText)
-	a.infoLbl.PaddingX, a.infoLbl.PaddingY = 10, 3
-	a.infoLbl.Muted = true
-	a.infoLbl.SetDock(widget.DockTop)
-	a.infoLbl.SetBounds(image.Rect(0, 0, w, 22))
+	status.SetBounds(image.Rect(0, 0, w, statusH))
 	row := widget.NewDockPanel()
+	row.SetDock(widget.DockTop)
+	row.SetBounds(image.Rect(0, 0, w, 28))
+	a.infoLbl = &chipBar{app: a}
 	a.slackLbl = widget.NewLabel("", widget.CurrentTheme().LabelText)
-	a.slackLbl.PaddingX, a.slackLbl.PaddingY = 10, 3
+	a.slackLbl.PaddingX, a.slackLbl.PaddingY = 12, 6
 	a.slackLbl.SetDock(widget.DockRight)
-	a.slackLbl.SetBounds(image.Rect(0, 0, 240, 24))
+	a.slackLbl.SetBounds(image.Rect(0, 0, 260, 28))
 	a.slackLbl.TextAlign = widget.TextAlignRight
-	a.slackLbl.Bold = true
+	a.slackLbl.FontSize = statusPt
 	a.msgLbl = widget.NewLabel("", widget.CurrentTheme().LabelText)
-	a.msgLbl.PaddingX, a.msgLbl.PaddingY = 10, 3
+	a.msgLbl.PaddingX, a.msgLbl.PaddingY = 12, 2
+	a.msgLbl.FontSize = statusPt
+	a.msgLbl.Muted = true
 	row.AddChild(a.slackLbl)
-	row.AddChild(a.msgLbl)
-	status.AddChild(a.infoLbl)
+	row.AddChild(a.infoLbl)
+	a.statusRow = row
 	status.AddChild(row)
+	status.AddChild(a.msgLbl)
 
 	// дерево каталогов
 	a.tree = widget.NewTreeViewWidget()
@@ -200,20 +210,10 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	}
 
 	// список записей
-	pathBar := widget.NewDockPanel()
-	pathBar.SetBackgroundRole(widget.BackgroundWindow)
-	pathBar.SetDock(widget.DockTop)
-	pathBar.SetBounds(image.Rect(0, 0, w, 36))
-	a.upBtn = widget.NewButton("")
-	a.upBtn.IconSize = 16
-	a.upBtn.SetDock(widget.DockLeft)
-	a.upBtn.SetBounds(image.Rect(0, 0, 96, 36))
-	a.upBtn.OnClick = a.goUp
-	a.pathLbl = widget.NewLabel("/", widget.CurrentTheme().LabelText)
-	a.pathLbl.PaddingX, a.pathLbl.PaddingY = 10, 9
-	a.pathLbl.Bold = true
-	pathBar.AddChild(a.upBtn)
-	pathBar.AddChild(a.pathLbl)
+	a.crumbs = newCrumbBar(a)
+	a.crumbs.SetDock(widget.DockTop)
+	a.crumbs.SetBounds(image.Rect(0, 0, w, crumbH))
+	a.upBtn = a.crumbs.up
 
 	a.grid = widget.NewDataGridWidget()
 	g := a.grid.Grid
@@ -221,6 +221,7 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	g.CanUserSortColumns = true
 	g.CanUserResizeColumns = true
 	g.RowHeight = rowHeight
+	g.HeaderHeight = 32
 	addCol := func(c datagrid.Column, key, efsKey, sortKey string, width float64) {
 		if s, ok := c.(interface{ SetSortPath(string) }); ok {
 			s.SetSortPath("Const")
@@ -239,11 +240,11 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	addCol(datagrid.NewTemplateColumn("", a.drawNameCell), "col.name", "", "name", 0)
 	addCol(datagrid.NewTextColumn("", "Type"), "col.type", "", "type", 120)
 	addCol(datagrid.NewTemplateColumn("", rightCell(func(r *Row) string { return r.Size }, 8)), "col.size", "", "size", 92)
-	addCol(datagrid.NewTextColumn("", "Mode"), "col.mode", "", "mode", 124)
+	addCol(datagrid.NewTemplateColumn("", a.monoCell(func(r *Row) string { return r.Mode }, false, 0)), "col.mode", "", "mode", 132)
 	addCol(datagrid.NewTextColumn("", "Owner"), "col.owner", "", "owner", 72)
 	addCol(datagrid.NewTextColumn("", "Mtime"), "col.mtime", "", "mtime", 138)
-	addCol(datagrid.NewTextColumn("", "Offset"), "col.offset", "col.extents", "offset", 88)
-	addCol(datagrid.NewTemplateColumn("", rightCell(func(r *Row) string { return r.Inode }, 22)), "col.inode", "col.first", "ino", 82)
+	addCol(datagrid.NewTemplateColumn("", a.monoCell(func(r *Row) string { return r.Offset }, false, 0)), "col.offset", "col.extents", "offset", 96)
+	addCol(datagrid.NewTemplateColumn("", a.monoCell(func(r *Row) string { return r.Inode }, true, 22)), "col.inode", "col.first", "ino", 82)
 	g.OnSorting = func(e *datagrid.SortingEvent) {
 		for _, c := range a.cols {
 			if c.col == e.Column {
@@ -264,21 +265,26 @@ func NewApp(eng *engine.Engine, w, h int, logger *slog.Logger) *App {
 	g.SetItemsSource(a.rows)
 
 	right := widget.NewDockPanel()
-	right.AddChild(pathBar)
-	right.AddChild(a.grid)
+	right.AddChild(a.crumbs)
+	right.AddChild(&fontGrid{DataGridWidget: a.grid, slot: &a.textCtx})
 
 	split := widget.NewSplitPanel(widget.OrientationHorizontal)
 	split.Position = 0.24
+	split.SplitterSize = 4
 	split.MinFirst, split.MinSecond = 160, 500
 	split.AddChild(a.tree)
 	split.AddChild(right)
+	a.split = split
+	a.welcome = newWelcome(a)
 
 	b := body{DockPanel: widget.NewDockPanel(), app: a}
 	b.SetBackgroundRole(widget.BackgroundWindow)
 	b.AddChild(a.menu)
-	b.AddChild(tb)
+	b.AddChild(a.tbw)
 	b.AddChild(status)
-	b.AddChild(split)
+	b.AddChild(a.welcome)
+	a.body = b.DockPanel
+	a.shown = a.welcome
 
 	a.root = widget.NewWindow(appName, w, h)
 	a.root.ShowLocaleIndicator = false
@@ -360,7 +366,7 @@ func (a *App) applyTexts() {
 	a.imgDD.SetToolTip(T("tip.imageSel"))
 	a.applyHeaders()
 	a.grid.Grid.EmptyStateText = T("grid.empty")
-	a.tb.SetBounds(a.tb.Bounds())
+	a.tbw.SetBounds(a.tb.Bounds())
 	a.tb.Invalidate()
 	a.grid.Invalidate()
 	a.applyIcons()
@@ -382,22 +388,44 @@ func (a *App) applyHeaders() {
 // isEFS — открыт флеш-образ (только чтение).
 func (a *App) isEFS() bool { return a.doc != nil && a.doc.IsEFS() }
 
+// allowed — доступна ли правка cmd (save, saveas, replace, delete).
+// У EFS: замена при наличии редактора, сохранение после правки.
+func (a *App) allowed(cmd string) bool {
+	if !a.isEFS() {
+		return true
+	}
+	if cmd != "save" && cmd != "saveas" && cmd != "replace" && cmd != "delete" {
+		return true
+	}
+	switch cmd {
+	case "replace":
+		return a.doc.Editable()
+	case "save", "saveas":
+		return a.doc.Dirty()
+	}
+	return false
+}
+
 // applyIcons перерисовывает значки под цвет темы.
 func (a *App) applyIcons() {
 	fg := a.textColor()
-	ro := a.isEFS()
+	a.styleToolbar()
 	for _, it := range a.tbItems {
-		off := it.edit && ro
+		off := !a.allowed(it.icon) || a.doc == nil && it.icon != "open"
 		it.btn.SetEnabled(!off)
 		if off {
-			it.btn.Icon = DimIcon(it.icon, 16, fg) // обход ENGINE_ISSUES №9
+			it.btn.BorderColor = mix(a.pal().soft, a.pal().bg, 0.5)
+			it.btn.Icon = DimIcon(it.icon, tbIconSize, fg) // обход ENGINE_ISSUES №9
 		} else {
-			it.btn.Icon = Icon(it.icon, 16, fg)
+			it.btn.Icon = Icon(it.icon, tbIconSize, fg)
 		}
 		it.btn.Invalidate()
 	}
-	a.upBtn.Icon = Icon("up", 16, fg)
-	a.upBtn.Invalidate()
+	if a.openMB != nil {
+		a.openMB.SetMenuEnabled(true)
+	}
+	a.applyUpIcon()
+	a.styleViews()
 	a.root.SetIcon(Icon(IconImage, 16, fg))
 	a.refreshTreeIcons()
 }
@@ -422,19 +450,20 @@ func (a *App) refreshTreeIcons() {
 // buildMenus собирает главное меню на текущем языке.
 func (a *App) buildMenus() {
 	ic := a.menuIcon
-	ro := a.isEFS()
 	file := widget.MenuBarItem{Text: T("menu.file"), Items: []widget.MenuItem{
-		{Text: T("cmd.open"), Icon: ic(IconFolderOpen), Shortcut: "Ctrl+O", OnClick: a.cmdOpen},
-		{Text: T("cmd.save"), Icon: ic("save"), Shortcut: "Ctrl+S", Disabled: ro, OnClick: a.cmdSave},
-		{Text: T("cmd.saveAs"), Icon: ic("saveas"), Shortcut: "Ctrl+Shift+S", Disabled: ro, OnClick: a.cmdSaveAs},
+		{Text: T("cmd.open"), Icon: ic("open"), Shortcut: "Ctrl+O", OnClick: a.cmdOpen},
+		{Text: T("cmd.save"), Icon: ic("save"), Shortcut: "Ctrl+S", Disabled: !a.allowed("save"), OnClick: a.cmdSave},
+		{Text: T("cmd.saveAs"), Icon: ic("saveas"), Shortcut: "Ctrl+Shift+S", Disabled: !a.allowed("saveas"), OnClick: a.cmdSaveAs},
+		{Separator: true},
+		{Text: T("menu.recent"), SubItems: a.recentMenuItems()},
 		{Separator: true},
 		{Text: T("cmd.imageProps"), Icon: ic("props"), Shortcut: "Ctrl+I", OnClick: a.cmdProperties},
 		{Separator: true},
 		{Text: T("cmd.exit"), Shortcut: "Alt+F4", OnClick: a.cmdExit},
 	}}
 	edit := widget.MenuBarItem{Text: T("menu.edit"), Items: []widget.MenuItem{
-		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: ro, OnClick: a.cmdReplace},
-		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: ro, OnClick: a.cmdDelete},
+		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: !a.allowed("replace"), OnClick: a.cmdReplace},
+		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: a.cmdDelete},
 		{Separator: true},
 		{Text: T("cmd.entryProps"), Icon: ic("props"), Shortcut: "Alt+Enter", OnClick: a.cmdEntryProperties},
 	}}
@@ -463,6 +492,9 @@ func (a *App) buildMenus() {
 	}}
 	a.menu.SetMenus(file, edit, extract, images, view, help)
 	a.fixMenuBounds()
+	if a.welcome != nil {
+		a.welcome.refresh()
+	}
 }
 
 // fixMenuBounds: обход ENGINE_ISSUES №8 (меню раздувает раскладку).
@@ -562,6 +594,7 @@ func (a *App) refreshChrome() {
 	}
 	a.infoLbl.SetText(a.statusInfo())
 	a.showSlack()
+	a.applyIcons()
 }
 
 func checksumText(c qnxifs.Checksums, ok bool) string {
@@ -616,6 +649,7 @@ func (a *App) statusInfo() string {
 func (a *App) setDoc(d *Document, dir, sel string) {
 	a.doc = d
 	a.cur = nil
+	a.showMain(true)
 	a.applyHeaders()
 	a.applyIcons()
 	a.rebuildTree()
@@ -797,8 +831,9 @@ func (a *App) showDir(n *Node, sel string) {
 	if selIdx >= 0 {
 		a.grid.Grid.SetSelectedIndex(selIdx)
 	}
-	a.pathLbl.SetText(DisplayPath(n.Path))
 	a.upBtn.SetEnabled(n.Parent != nil)
+	a.crumbs.SetPath(n)
+	a.applyUpIcon()
 	a.selectTree(n)
 	// обход ENGINE_ISSUES №1: модель не будит перерисовку
 	a.grid.Invalidate()
@@ -879,9 +914,9 @@ func (a *App) rowMenu(item any, _ int) []widget.MenuItem {
 	return []widget.MenuItem{
 		{Text: open, Icon: ic(openIcon), Shortcut: "Enter", OnClick: func() { a.activate(r) }},
 		{Text: T("cmd.extract"), Icon: ic("extract"), Shortcut: "Ctrl+E", Disabled: !isFile, OnClick: a.cmdExtract},
-		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: !isFile || a.isEFS(), OnClick: a.cmdReplace},
+		{Text: T("cmd.replace"), Icon: ic("replace"), Shortcut: "Ctrl+R", Disabled: !isFile || !a.allowed("replace"), OnClick: a.cmdReplace},
 		{Separator: true},
-		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: a.isEFS(), OnClick: a.cmdDelete},
+		{Text: T("cmd.delete"), Icon: ic("delete"), Shortcut: "Del", Disabled: !a.allowed("delete"), OnClick: a.cmdDelete},
 		{Separator: true},
 		{Text: T("cmd.entryProps"), Icon: ic("props"), Shortcut: "Alt+Enter", OnClick: func() { a.entryProperties(n) }},
 	}
@@ -937,13 +972,23 @@ func (a *App) needDoc() bool {
 	return true
 }
 
-// refuseRO: EFS только для чтения — сообщить и отказать.
-func (a *App) refuseRO() bool {
-	if !a.isEFS() {
+// refuse: правка cmd недоступна — сообщить и отказать.
+func (a *App) refuse(cmd string) bool {
+	if a.allowed(cmd) {
 		return false
 	}
-	a.setMsg(T("msg.efsRO"))
-	a.mb.ShowInfo(appName, T("msg.efsRO"))
+	msg := T("msg.efsRO")
+	switch cmd {
+	case "save", "saveas":
+		msg = T("msg.noChanges")
+	case "replace":
+		msg = T("msg.efsNoEditor")
+		if a.doc.eedErr != nil {
+			msg += "\n" + a.doc.eedErr.Error()
+		}
+	}
+	a.setMsg(strings.SplitN(msg, "\n", 2)[0])
+	a.mb.ShowInfo(appName, msg)
 	return true
 }
 
@@ -976,14 +1021,9 @@ func (a *App) cmdOpen() {
 	}
 	a.askSave(func() {
 		opts := widget.FileDialogOptions{
-			Title: T("dlg.openTitle"),
-			Filters: []widget.FileFilter{
-				{Label: T("filter.ifs"), Exts: []string{".ifs", ".efs", ".bin", ".img", ".raw"}},
-				{Label: T("filter.all"), Exts: []string{"*"}},
-			},
-		}
-		if a.doc != nil && a.doc.Path != "" {
-			opts.StartDir = filepath.Dir(a.doc.Path)
+			Title:    T("dlg.openTitle"),
+			Filters:  openFilters(),
+			StartDir: a.startDir(DirImage),
 		}
 		a.mb.ShowOpenFile(opts, func(path string, ok bool) {
 			if ok {
@@ -1013,6 +1053,7 @@ func (a *App) openPath(path string) {
 			a.log.Info("образ открыт", "path", path, "format", d.Format, "images", len(d.Images), "active", d.Active+1,
 				"entries", len(d.Entries()), "took", time.Since(start))
 			a.setDoc(d, "", "")
+			a.rememberFile(path)
 			if d.ReadOnly != nil && !d.IsEFS() {
 				a.mb.ShowWarning(appName, Tf("err.readOnly", d.ReadOnly.Error()))
 			}
@@ -1036,26 +1077,28 @@ func (a *App) OpenDemo() error {
 }
 
 func (a *App) cmdSave() {
-	if !a.needDoc() || a.refuseRO() {
+	if !a.needDoc() || a.refuse("save") {
 		return
 	}
 	a.save(a.doc.Path, nil)
 }
 
 func (a *App) cmdSaveAs() {
-	if !a.needDoc() || a.refuseRO() {
+	if !a.needDoc() || a.refuse("saveas") {
 		return
 	}
 	a.saveAs(nil)
 }
 
 func (a *App) saveAs(next func()) {
-	opts := widget.FileDialogOptions{Title: T("dlg.saveAs"), InitialName: a.doc.Name}
-	if a.doc.Path != "" {
-		opts.StartDir = filepath.Dir(a.doc.Path)
-	}
+	ext := a.doc.DefaultExt()
+	opts := widget.FileDialogOptions{Title: T("dlg.saveAs"), InitialName: a.doc.Name,
+		StartDir: a.startDir(DirImage), Filters: saveFilters(a.doc.IsEFS(), ext)}
 	a.mb.ShowSaveFile(opts, func(path string, ok bool) {
 		if ok {
+			if filepath.Ext(path) == "" {
+				path += ext
+			}
 			a.save(path, next)
 		}
 	})
@@ -1080,7 +1123,7 @@ func (a *App) save(path string, next func()) {
 			made, err = SaveImage(path, data, same)
 		}
 		if err == nil {
-			nd, err = OpenDocument(path, filepath.Base(path), data, doc.Active)
+			nd, err = OpenDocumentAs(path, filepath.Base(path), data, doc.Active, doc.Format)
 			if err != nil {
 				err = Errf("err.readBack", err)
 			}
@@ -1096,6 +1139,7 @@ func (a *App) save(path string, next func()) {
 			}
 			a.log.Info("образ сохранён", "path", path, "bytes", len(data), "backup", made, "encode", took)
 			a.setDoc(nd, dir, sel)
+			a.rememberFile(path)
 			msg := Tf("msg.saved", filepath.Base(path))
 			if made {
 				msg += Tf("msg.backup", filepath.Base(BackupPath(path)))
@@ -1171,10 +1215,12 @@ func (a *App) cmdExtract() {
 		a.showErr(T("err.read"), err)
 		return
 	}
-	a.mb.ShowSaveFile(widget.FileDialogOptions{Title: T("dlg.extract"), InitialName: SanitizeComponent(n.Name)}, func(path string, ok bool) {
+	opts := widget.FileDialogOptions{Title: T("dlg.extract"), InitialName: SanitizeComponent(n.Name), StartDir: a.startDir(DirExtract)}
+	a.mb.ShowSaveFile(opts, func(path string, ok bool) {
 		if !ok {
 			return
 		}
+		a.rememberDir(DirExtract, filepath.Dir(path))
 		if err := WriteAtomic(path, data); err != nil {
 			a.showErr(T("err.write"), err)
 			return
@@ -1188,8 +1234,9 @@ func (a *App) cmdExtractAll() {
 	if !a.needDoc() {
 		return
 	}
-	a.mb.ShowPickFolder(widget.FileDialogOptions{Title: T("dlg.extractDir")}, func(dir string, ok bool) {
+	a.mb.ShowPickFolder(widget.FileDialogOptions{Title: T("dlg.extractDir"), StartDir: a.startDir(DirExtract)}, func(dir string, ok bool) {
 		if ok {
+			a.rememberDir(DirExtract, dir)
 			a.extractAllTo(dir)
 		}
 	})
@@ -1232,7 +1279,7 @@ func (a *App) afterEdit(sel string) {
 }
 
 func (a *App) cmdDelete() {
-	if !a.needDoc() || a.refuseRO() {
+	if !a.needDoc() || a.refuse("delete") {
 		return
 	}
 	n := a.selectedNode()
@@ -1244,7 +1291,7 @@ func (a *App) cmdDelete() {
 }
 
 func (a *App) deleteNode(n *Node) {
-	if !a.needDoc() || a.refuseRO() {
+	if !a.needDoc() || a.refuse("delete") {
 		return
 	}
 	name := DisplayPath(n.Path)
@@ -1283,15 +1330,18 @@ func (a *App) doDelete(n *Node, tree bool) {
 }
 
 func (a *App) cmdReplace() {
-	if !a.needDoc() || a.refuseRO() {
+	if !a.needDoc() || a.refuse("replace") {
 		return
 	}
 	n := a.selectedFile()
 	if n == nil {
 		return
 	}
-	a.mb.ShowOpenFile(widget.FileDialogOptions{Title: Tf("dlg.replace", n.Name)}, func(path string, ok bool) {
+	opts := widget.FileDialogOptions{Title: Tf("dlg.replace", n.Name), StartDir: a.startDir(DirReplace),
+		Filters: []widget.FileFilter{{Label: T("filter.all"), Exts: []string{"*"}}}}
+	a.mb.ShowOpenFile(opts, func(path string, ok bool) {
 		if ok {
+			a.rememberDir(DirReplace, filepath.Dir(path))
 			a.replaceFromFile(n, path)
 		}
 	})
@@ -1308,6 +1358,10 @@ func (a *App) replaceFromFile(n *Node, path string) {
 
 // replaceWith заменяет содержимое и сообщает итог.
 func (a *App) replaceWith(n *Node, data []byte, src string) {
+	if a.isEFS() {
+		a.replaceEFS(n, data, src)
+		return
+	}
 	info, err := a.doc.Replace(n, data)
 	a.afterEdit(n.Path)
 	if err != nil {
@@ -1340,7 +1394,7 @@ func (a *App) onDrop(x, y int, paths []string) {
 			if r, ok := a.grid.Grid.ItemAtRow(row).(*Row); ok && !r.up && r.node.Entry != nil && r.node.Entry.Kind == qnxifs.KindFile {
 				n, src := r.node, paths[0]
 				a.grid.Grid.SetSelectedIndex(row)
-				if a.refuseRO() {
+				if a.refuse("replace") {
 					return
 				}
 				a.mb.ShowQuestion(T("drop.title"), Tf("drop.ask", DisplayPath(n.Path), filepath.Base(src)), func(res widget.MessageBoxResult) {

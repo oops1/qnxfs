@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"image"
@@ -18,15 +19,19 @@ import (
 )
 
 // RunShots рисует кадры без окна и пишет их в dir.
-func RunShots(dir, imagePath string, startImage int, format DocFormat, theme ThemeMode, lang Lang, logger *slog.Logger) ([]string, error) {
+func RunShots(dir, imagePath string, startImage int, format DocFormat, theme ThemeMode, lang Lang, size image.Point, logger *slog.Logger) ([]string, error) {
+	w, h := winW, winH
+	if size.X > 0 && size.Y > 0 {
+		w, h = size.X, size.Y
+	}
 	widget.UseMemoryClipboard()
 	defer SetLang(CurrentLang())
 	SetLang(lang)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	eng := engine.New(winW, winH, 30)
-	a := NewApp(eng, winW, winH, logger)
+	eng := engine.New(w, h, 30)
+	a := NewApp(eng, w, h, logger)
 	a.loc = time.UTC // кадры не зависят от пояса
 	eng.SetRoot(a.root)
 	a.sysDark = window.DetectSystemTheme() == window.SystemThemeDark
@@ -34,16 +39,6 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 	eng.SetFocus(a.grid)
 	a.StartImage = startImage
 	a.Format = format
-
-	if imagePath != "" {
-		a.openPath(imagePath) // синхронно: async=false
-		if a.doc == nil {
-			return nil, errors.New(Tf("err.open", imagePath))
-		}
-		eng.CloseModal(nil)
-	} else if err := a.OpenDemo(); err != nil {
-		return nil, err
-	}
 
 	var frames []string
 	save := func(name string) error {
@@ -58,6 +53,31 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 		frames = append(frames, p)
 		return png.Encode(f, img)
 	}
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{{"recent-demo.ifs", DemoImage()}, {"recent-demo.efs", DemoEFS()}} {
+		p := filepath.Join(dir, f.name)
+		if err := os.WriteFile(p, f.data, 0o644); err != nil {
+			return nil, err
+		}
+		a.cfg.AddRecent(p)
+	}
+	a.welcome.refresh()
+	if err := save("0-welcome.png"); err != nil {
+		return nil, err
+	}
+
+	if imagePath != "" {
+		a.openPath(imagePath) // синхронно: async=false
+		if a.doc == nil {
+			return nil, errors.New(Tf("err.open", imagePath))
+		}
+		eng.CloseModal(nil)
+	} else if err := a.OpenDemo(); err != nil {
+		return nil, err
+	}
+
 	key := func(code widget.KeyCode, mod widget.KeyMod) {
 		eng.SendKeyEvent(widget.KeyEvent{Code: code, Mod: mod, Pressed: true})
 		eng.SendKeyEvent(widget.KeyEvent{Code: code, Mod: mod})
@@ -139,7 +159,7 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 			}
 			a.showDir(n.Parent, n.Path)
 			if a.isEFS() {
-				key(widget.KeyR, widget.ModCtrl) // отказ: только чтение
+				a.replaceWith(n, []byte("заменено\n"), "short.txt") // размер не совпал
 				return nil
 			}
 			a.replaceWith(n, []byte("заменено из IFS Manager\n"), "shot.txt")
@@ -224,6 +244,30 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 				}},
 			)
 		}
+	}
+	if a.isEFS() {
+		replaced := struct {
+			name string
+			do   func() error
+		}{"8b-efs-replaced.png", func() error {
+			closeModal()
+			n := firstFile(a.doc.Tree, true, a)
+			if n == nil {
+				return nil
+			}
+			orig, _ := a.doc.ReadFile(n)
+			repl := bytes.ToUpper(orig)
+			if len(repl) != len(orig) {
+				repl = orig
+			}
+			a.efsWarned = true
+			a.replaceWith(n, repl, "upper.txt")
+			return nil
+		}}
+		steps = append(steps[:8], append([]struct {
+			name string
+			do   func() error
+		}{replaced}, steps[8:]...)...)
 	}
 	for _, s := range steps {
 		if err := s.do(); err != nil {
