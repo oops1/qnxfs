@@ -179,7 +179,7 @@ func TestIFSAddNoSpace(t *testing.T) {
 	}
 	_, err := d.AddEntries("etc", []AddItem{{Rel: "big", Kind: efs.KindFile, Data: demoBinary(free+4096, 5)}}, AddOptions{}, nil)
 	var ns *IFSNoSpace
-	if !errors.Is(err, qnxifs.ErrNoSpace) || !errors.As(err, &ns) || ns.Avail != free || ns.Grow <= free {
+	if !errors.Is(err, qnxifs.ErrNoSpace) || !errors.As(err, &ns) || ns.Avail != DemoPadding || ns.Grow-ns.Avail <= 4096 {
 		t.Fatalf("нет места: %v %+v", err, ns)
 	}
 	if !strings.Contains(addErrText(err), FormatSize(ns.Grow-ns.Avail)) {
@@ -305,5 +305,33 @@ func TestIFSAppEdits(t *testing.T) {
 	}
 	if got := ifsContent(t, img); got["etc/pkg2/sub/note.txt"] != "hi\n" || got["sys/boot/.script"] == "" {
 		t.Error("сохранённое содержимое")
+	}
+}
+
+// Паника внутри пакета — ошибка и полный откат.
+func TestBatchPanicRollback(t *testing.T) {
+	for name, d := range map[string]*Document{"ifs": openIFS(t, DemoImage(), 0), "efs": openDemoEFS(t)} {
+		t.Run(name, func(t *testing.T) {
+			ops, err := d.ops()
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap, _ := d.Bytes()
+			err = ops.atomic(func() error {
+				if _, err := ops.addFile("etc/p", []byte("1"), 0, false); err != nil {
+					t.Fatal(err)
+				}
+				panic("boom")
+			})
+			if err == nil || !strings.Contains(err.Error(), "boom") {
+				t.Fatalf("ошибка: %v", err)
+			}
+			if now, _ := d.Bytes(); !bytes.Equal(now, snap) || d.Dirty() {
+				t.Fatal("паника не откачена")
+			}
+			if _, err := d.AddEntries("etc", []AddItem{{Rel: "q", Kind: efs.KindFile, Data: []byte("2")}}, AddOptions{}, nil); err != nil || d.Tree.Find("etc/q") == nil || d.Tree.Find("etc/p") != nil {
+				t.Fatalf("после паники: %v", err)
+			}
+		})
 	}
 }

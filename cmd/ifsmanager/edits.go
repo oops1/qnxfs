@@ -1,7 +1,7 @@
 package main
 
 import (
-	"fmt"
+	"errors"
 	"strings"
 
 	"github.com/oops1/qnxfs/efs"
@@ -194,49 +194,33 @@ func (o ifsOps) move(p, newPath string) (opInfo, error) {
 
 // IFSNoSpace — образ перестал помещаться перед следующим.
 type IFSNoSpace struct {
-	Grow, Avail int // growth and padding before the edit
+	Grow, Avail int // growth and padding, from the library
+	Err         error
 }
 
 func (e *IFSNoSpace) Error() string {
 	return Tf("ifs.noSpace", FormatSize(e.Grow), FormatSize(e.Avail), FormatSize(e.Grow-e.Avail))
 }
 
-func (e *IFSNoSpace) Unwrap() error { return qnxifs.ErrNoSpace }
+func (e *IFSNoSpace) Unwrap() error { return e.Err }
 
-// atomic: снимок контейнера, откат повторным открытием.
-func (o ifsOps) atomic(fn func() error) (err error) {
-	d := o.d
-	snap, err := d.Bytes()
-	if err != nil {
+// ifsNoSpace adds the numbers of a batch fit error.
+func ifsNoSpace(err error) error {
+	var ns *qnxifs.NoSpaceError
+	if !errors.As(err, &ns) {
 		return err
 	}
-	was := d.Dirty()
-	avail0, bounded := d.ed.Slack()
-	defer func() {
-		recovered(&err)
-		if err == nil {
-			return
-		}
-		d.container, d.modified = snap, was
-		if d.Active >= 0 {
-			d.Images = qnxifs.ScanImages(snap)
-		}
-		if lerr := d.load(); lerr != nil {
-			err = fmt.Errorf("%w; %v", err, lerr)
-		}
-	}()
-	if err = fn(); err != nil {
-		return err
-	}
-	if !bounded {
-		return nil
-	}
-	if avail, _ := d.ed.Slack(); avail < 0 {
-		return &IFSNoSpace{Grow: avail0 - avail, Avail: max(avail0, 0)}
-	}
-	return nil
+	return &IFSNoSpace{Grow: ns.Need, Avail: max(ns.Available, 0), Err: err}
 }
 
+// atomic: Batch библиотеки, паника — ошибка с откатом.
+func (o ifsOps) atomic(fn func() error) error {
+	err := o.d.ed.Batch(func() (err error) {
+		defer recovered(&err)
+		return fn()
+	})
+	return ifsNoSpace(err)
+}
 func (o ifsOps) done() {
 	if o.d.ed.Dirty() {
 		o.d.refresh()

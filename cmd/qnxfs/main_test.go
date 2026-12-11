@@ -522,3 +522,24 @@ func TestCLIIFSAddSecondImage(t *testing.T) {
 		t.Fatalf("cat %q", cat)
 	}
 }
+
+func TestCLIIFSRmBatch(t *testing.T) {
+	_, image := testImage(t)
+	orig := mustRead(t, image)
+	if _, _, code := runCLI(t, "rm", "-no-backup", image, "etc/conf", "nope"); code != 1 {
+		t.Fatalf("code %d", code)
+	}
+	if !bytes.Equal(mustRead(t, image), orig) {
+		t.Fatal("image written after a failed rm")
+	}
+	out2(t, "rm", "-no-backup", image, "etc/conf", "bin/link")
+	img, err := qnxifs.ParseImagefs(mustRead(t, image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range img.Entries {
+		if e.Path == "etc/conf" || e.Path == "bin/link" {
+			t.Fatalf("%s kept", e.Path)
+		}
+	}
+}

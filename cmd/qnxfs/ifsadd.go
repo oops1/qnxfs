@@ -73,51 +73,54 @@ func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrF
 		return ed.finish(image, o, stdout)
 	}
 	files, dirs, skipped, moved := 0, 0, 0, 0
-	err := filepath.WalkDir(local, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(local, p)
-		target := strings.Trim(dest, "/")
-		if rel != "." {
-			target = strings.TrimPrefix(target+"/"+filepath.ToSlash(rel), "/")
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		at, err := ifsAttrs(a, fileTime(fi))
-		if err != nil {
-			return err
-		}
-		var info qnxifs.AddInfo
-		switch {
-		case d.IsDir():
-			if ifsIsDir(ed, target) {
-				return nil
-			}
-			if rel == "." {
-				n, err := ed.MkdirAll(target, at)
-				dirs += n
+	// One atomic batch: verified once at the end.
+	err := ed.Batch(func() error {
+		return filepath.WalkDir(local, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
 				return err
 			}
-			info, err = ed.Mkdir(target, at)
-			dirs++
-		case d.Type().IsRegular():
-			content, err2 := os.ReadFile(p)
-			if err2 != nil {
-				return err2
+			rel, _ := filepath.Rel(local, p)
+			target := strings.Trim(dest, "/")
+			if rel != "." {
+				target = strings.TrimPrefix(target+"/"+filepath.ToSlash(rel), "/")
 			}
-			info, err = ed.AddFile(target, content, at)
-			files++
-		default:
-			fmt.Fprintf(stderr, "skipping %s (not a regular file or directory)\n", p)
-			skipped++
-		}
-		if info.Relocated {
-			moved++
-		}
-		return err
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			at, err := ifsAttrs(a, fileTime(fi))
+			if err != nil {
+				return err
+			}
+			var info qnxifs.AddInfo
+			switch {
+			case d.IsDir():
+				if ifsIsDir(ed, target) {
+					return nil
+				}
+				if rel == "." {
+					n, err := ed.MkdirAll(target, at)
+					dirs += n
+					return err
+				}
+				info, err = ed.Mkdir(target, at)
+				dirs++
+			case d.Type().IsRegular():
+				content, err2 := os.ReadFile(p)
+				if err2 != nil {
+					return err2
+				}
+				info, err = ed.AddFile(target, content, at)
+				files++
+			default:
+				fmt.Fprintf(stderr, "skipping %s (not a regular file or directory)\n", p)
+				skipped++
+			}
+			if info.Relocated {
+				moved++
+			}
+			return err
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("%w; nothing written", err)

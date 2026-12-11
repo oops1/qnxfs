@@ -300,12 +300,7 @@ func (img *Image) StartupChecksum() (Checksums, bool) {
 
 // ChecksumRegion sums 32-bit words in b and negates the result.
 func ChecksumRegion(b []byte, endian Endian) uint32 {
-	o := endian.order()
-	var sum uint32
-	for i := 0; i+4 <= len(b); i += 4 {
-		sum += o.Uint32(b[i:])
-	}
-	return -sum
+	return -wordSum(b, endian)
 }
 
 // candidateErrors keeps the most informative candidate error.
