@@ -11,5 +11,5 @@
 // blocks) are decompressed transparently by ReadFile.
 //
 // Parsing is read-only and bounded; hostile images yield errors.
-// Editor deletes and replaces files; HeaderECC seals headers.
+// Editor deletes, replaces, adds and moves entries.
 package efs

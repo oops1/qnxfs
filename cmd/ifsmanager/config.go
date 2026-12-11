@@ -18,6 +18,7 @@ type Config struct {
 	LastImageDir   string   `json:"lastImageDir,omitempty"`
 	LastExtractDir string   `json:"lastExtractDir,omitempty"`
 	LastReplaceDir string   `json:"lastReplaceDir,omitempty"`
+	LastAddDir     string   `json:"lastAddDir,omitempty"`
 	Recent         []string `json:"recent,omitempty"`
 }
 

@@ -15,6 +15,7 @@ const (
 	DirImage DirKind = iota
 	DirExtract
 	DirReplace
+	DirAdd
 )
 
 // maxRecent — длина списка недавних файлов.
@@ -26,6 +27,8 @@ func (c *Config) dirRef(k DirKind) *string {
 		return &c.LastExtractDir
 	case DirReplace:
 		return &c.LastReplaceDir
+	case DirAdd:
+		return &c.LastAddDir
 	}
 	return &c.LastImageDir
 }
@@ -42,7 +45,7 @@ func isDir(p string) bool {
 // Порядок: свой, остальные, каталог открытого образа, "".
 func (c *Config) StartDir(k DirKind, docPath string) string {
 	order := []DirKind{k}
-	for _, o := range []DirKind{DirImage, DirExtract, DirReplace} {
+	for _, o := range []DirKind{DirImage, DirExtract, DirReplace, DirAdd} {
 		if o != k {
 			order = append(order, o)
 		}

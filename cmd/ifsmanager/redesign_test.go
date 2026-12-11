@@ -30,7 +30,7 @@ func clickAt(eng *engine.Engine, r image.Rectangle) {
 // Панель помещается без шеврона; подписи на английском.
 func TestToolbarFits(t *testing.T) {
 	defer SetLang(CurrentLang())
-	want := []string{"Open", "Save", "Save as", "View", "Info", "Extract", "Extract all", "Replace", "Delete", "Image"}
+	want := []string{"Open", "Save", "Save as", "View", "Info", "Extract", "Extract all", "Replace", "Add", "Delete", "Image"}
 	for _, size := range []image.Point{{1200, 760}, {1000, 640}} {
 		for _, l := range []Lang{LangRU, LangEN} {
 			SetLang(l)
