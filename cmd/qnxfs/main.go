@@ -1,4 +1,4 @@
-// Command qnxfs inspects and edits QNX IFS images.
+// Command qnxfs inspects and edits QNX IFS and EFS images.
 package main
 
 import (
@@ -29,7 +29,8 @@ filesystems are detected by content, anything else is read as IFS).
 -image N selects the N-th bootable image of an IFS file (default 1);
 an EFS file holds one filesystem, so N must be 1.
 -raw (cat, EFS only) writes stored bytes instead of decompressed content.
-EFS images are read-only: rm and replace refuse to run on them.
+On EFS images replace only overwrites a file with a FILE of exactly
+the stored size (compressed files are refused); rm is not supported.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -534,6 +535,10 @@ func openForEdit(image string, sel *imageFlag) (*editSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newEditSession(l)
+}
+
+func newEditSession(l *loaded) (*editSession, error) {
 	if l.efs != nil {
 		return nil, errEFSReadOnly
 	}
@@ -616,11 +621,18 @@ func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return usageError("expected IMAGE PATH FILE")
 	}
 	image, path := fs.Arg(0), fs.Arg(1)
-	ed, err := openForEdit(image, sel)
+	l, err := load(image, sel)
 	if err != nil {
 		return err
 	}
 	content, err := os.ReadFile(fs.Arg(2))
+	if err != nil {
+		return err
+	}
+	if l.efs != nil {
+		return replaceEFS(l, image, path, content, &o, stdout)
+	}
+	ed, err := newEditSession(l)
 	if err != nil {
 		return err
 	}

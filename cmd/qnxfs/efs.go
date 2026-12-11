@@ -12,7 +12,43 @@ import (
 	qnxifs "github.com/oops1/qnxfs/ifs"
 )
 
-var errEFSReadOnly = errors.New("EFS images are read-only in this version")
+var errEFSReadOnly = errors.New("EFS images support only same-size replace; rm is not available")
+
+// replaceEFS overwrites a file's content, size unchanged.
+func replaceEFS(l *loaded, image, path string, content []byte, o *outputFlags, stdout io.Writer) error {
+	e, err := findEFS(l.efs, path)
+	if err != nil {
+		return err
+	}
+	if e.Kind != efs.KindFile {
+		return fmt.Errorf("%s: not a regular file (%s)", path, e.Kind)
+	}
+	if e.Compressed {
+		return fmt.Errorf("%s is stored compressed (%d bytes, %d uncompressed); EFS replace cannot recompress it, nothing written",
+			path, e.Size, e.UncompressedSize)
+	}
+	if len(content) != e.Size {
+		return fmt.Errorf("%s: stored size is %d bytes, new content has %d; only same-size replacement is supported for EFS images, nothing written",
+			path, e.Size, len(content))
+	}
+	ed, err := efs.OpenEditor(l.data)
+	if err != nil {
+		return fmt.Errorf("EFS: %w", err)
+	}
+	if err := ed.ReplaceSameSize(path, content); err != nil {
+		return fmt.Errorf("%w; nothing written", err)
+	}
+	var ptrs []string
+	for i, x := range e.Extents {
+		if i == 8 {
+			ptrs = append(ptrs, fmt.Sprintf("... +%d", len(e.Extents)-i))
+			break
+		}
+		ptrs = append(ptrs, x.Ptr.String())
+	}
+	fmt.Fprintf(stdout, "replaced /%s in place (%d bytes, %d extents: %s)\n", e.Path, e.Size, len(e.Extents), strings.Join(ptrs, " "))
+	return o.save(image, ed.Bytes(), stdout)
+}
 
 func infoEFS(w io.Writer, img *efs.Image) {
 	st := img.Stats()
