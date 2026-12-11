@@ -26,6 +26,7 @@ const usage = `usage:
   qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
   qnxfs [-format F]            add     [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-r] IMAGE DEST LOCAL
   qnxfs [-format F]            mkdir   [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
+  qnxfs [-format F]            mv      [-o OUT] [-no-backup] IMAGE SRC DST
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
 filesystems are detected by content, anything else is read as IFS).
@@ -40,7 +41,9 @@ compact by themselves when needed. add and mkdir (EFS only) create
 entries: add copies LOCAL (a file, or with -r a directory tree) to
 DEST with the local modification time; -z stores files UCL-compressed;
 -mode, -uid and -gid default to the siblings' mode and the parent's
-owner; mkdir -p creates missing parents.
+owner; mkdir -p creates missing parents. mv (EFS only) renames or moves
+an entry with its subtree; a DST that is a directory receives SRC under
+its own name, like mv.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -109,7 +112,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cmds := map[string]func([]string, *imageFlag, io.Writer, io.Writer) error{
 		"info": cmdInfo, "ls": cmdLs, "cat": cmdCat, "extract": cmdExtract,
 		"rm": cmdRm, "replace": cmdReplace, "compact": cmdCompact,
-		"add": cmdAdd, "mkdir": cmdMkdir,
+		"add": cmdAdd, "mkdir": cmdMkdir, "mv": cmdMv,
 	}
 	fn, ok := cmds[args[0]]
 	if !ok {

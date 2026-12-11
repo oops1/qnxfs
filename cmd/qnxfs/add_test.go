@@ -79,3 +79,43 @@ func TestEFSAdd(t *testing.T) {
 		t.Fatalf("IFS add: %d %s", code, errs)
 	}
 }
+
+func TestEFSMv(t *testing.T) {
+	dir, image := efsFile(t)
+	out := filepath.Join(dir, "out.efs")
+	stdout, errs, code := runCLI(t, "mv", "-o", out, image, "readme", "README")
+	if code != 0 || !strings.Contains(stdout, "moved /readme -> /README") {
+		t.Fatalf("rename: %d %s %s", code, stdout, errs)
+	}
+	if s, _, _ := runCLI(t, "cat", out, "README"); s != "read me\n" {
+		t.Fatalf("cat %q", s)
+	}
+	if stdout, errs, code = runCLI(t, "mv", "-no-backup", out, "README", "etc"); code != 0 || !strings.Contains(stdout, "-> /etc/README") {
+		t.Fatalf("into dir: %d %s %s", code, stdout, errs)
+	}
+	if stdout, errs, code = runCLI(t, "mv", "-no-backup", out, "etc", "conf.d"); code != 0 {
+		t.Fatalf("dir: %d %s %s", code, stdout, errs)
+	}
+	ls, _, _ := runCLI(t, "ls", out)
+	for _, p := range []string{"/conf.d/README", "/conf.d/conf", "/conf.d/zip.txt"} {
+		if !strings.Contains(ls, p) {
+			t.Fatalf("ls lacks %s:\n%s", p, ls)
+		}
+	}
+	if _, errs, code = runCLI(t, "mv", out, "conf.d", "conf.d/x"); code != 1 || !strings.Contains(errs, "invalid move") {
+		t.Fatalf("into itself: %d %s", code, errs)
+	}
+	if _, errs, code = runCLI(t, "mv", out, "conf.d/conf", "conf.d/README"); code != 1 || !strings.Contains(errs, "already exists") {
+		t.Fatalf("exists: %d %s", code, errs)
+	}
+	if stdout, _, code = runCLI(t, "mv", out, "conf.d", "conf.d"); code != 0 || !strings.Contains(stdout, "nothing written") {
+		t.Fatalf("no-op: %d %s", code, stdout)
+	}
+	if info, _, _ := runCLI(t, "info", out); !strings.Contains(info, "consistency:      ok") {
+		t.Fatalf("info:\n%s", info)
+	}
+	_, ifsImage := testImage(t)
+	if _, errs, code := runCLI(t, "mv", ifsImage, "a", "b"); code != 1 || !strings.Contains(errs, "EFS images only") {
+		t.Fatalf("IFS: %d %s", code, errs)
+	}
+}

@@ -107,7 +107,7 @@ func splitPath(path string) (dir, name string, err error) {
 	} else {
 		name = p
 	}
-	if !validName([]byte(name)) || len(name) > maxNameLen {
+	if strings.HasSuffix(dir, "/") || strings.Contains(dir, "//") || !validName([]byte(name)) || len(name) > maxNameLen {
 		return "", "", fmt.Errorf("%w: %q", ErrBadName, name)
 	}
 	return dir, name, nil
