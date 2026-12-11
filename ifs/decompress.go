@@ -11,7 +11,10 @@ import (
 	"github.com/oops1/qnxfs/ucl"
 )
 
-// BlockMaxOutput is the maximum output of one LZO/UCL block.
+// BlockMaxOutput is the input size of one encoded LZO/UCL block.
+//
+// Decoding accepts larger blocks; some mkifs builds fill each
+// block up to 64 KiB of compressed bytes instead.
 const BlockMaxOutput = 64 * 1024
 
 // Limits bounds parsing work; zero fields select defaults.
@@ -90,6 +93,20 @@ func zlibStream(region []byte, limits Limits) ([]byte, error) {
 	}
 }
 
+// chainEnd returns the offset just past the zero terminator.
+func chainEnd(region []byte) (int, bool) {
+	pos := 0
+	for {
+		block, err := nextBlock(region, &pos)
+		if err != nil {
+			return 0, false
+		}
+		if block == nil {
+			return pos, true
+		}
+	}
+}
+
 // nextBlock returns the next chunk, or nil at the zero terminator.
 func nextBlock(region []byte, pos *int) ([]byte, error) {
 	p := *pos
@@ -124,14 +141,14 @@ func lzoChunks(region []byte, limits Limits) ([]byte, error) {
 		if left <= 0 {
 			return nil, ErrDecompressTooLarge
 		}
-		dec, err := lzo.Decompress(block, min(BlockMaxOutput, left))
+		dec, err := lzo.Decompress(block, left)
 		if err != nil {
 			if errors.Is(err, lzo.ErrOutputOverrun) {
 				return nil, ErrDecompressTooLarge
 			}
 			return nil, decompressErr("lzo", err)
 		}
-		if len(dec) > left || len(dec) > BlockMaxOutput {
+		if len(dec) > left {
 			return nil, ErrDecompressTooLarge
 		}
 		out = append(out, dec...)
@@ -149,7 +166,7 @@ func uclChunks(region []byte, limits Limits) ([]byte, error) {
 		if block == nil {
 			return out, nil
 		}
-		budget := min(BlockMaxOutput, limits.MaxDecompressed-len(out))
+		budget := limits.MaxDecompressed - len(out)
 		if budget <= 0 {
 			return nil, ErrDecompressTooLarge
 		}

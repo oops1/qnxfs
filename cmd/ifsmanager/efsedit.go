@@ -11,28 +11,93 @@ import (
 
 // replaceEFS — замена файла EFS содержимым любого размера.
 func (a *App) replaceEFS(n *Node, data []byte, src string) {
-	x := a.doc.EFSEntry(n.Entry)
+	d := a.doc
+	x := d.EFSEntry(n.Entry)
 	if x == nil || x.Kind != efs.KindFile {
 		a.setMsg(T("efs.notFile"))
 		a.mb.ShowWarning(Tf("err.replace", DisplayPath(n.Path)), T("efs.notFile"))
 		return
 	}
-	if need := a.doc.EFSNeed(n, len(data)); need > a.doc.efsFree {
-		a.showEFSNoSpace(n, need, a.doc.efsFree)
+	need := d.EFSNeed(n, len(data))
+	if need > d.efsFree+d.efsReclaim {
+		a.showEFSNoSpace(n, need)
 		return
 	}
-	note := ""
+	var notes []string
 	if x.Compressed {
-		note = T("efs.packedNote")
+		if h, ok := d.InflatorInfo(x); ok && h.Type == efs.CompressUCL {
+			notes = append(notes, T("efs.packedUCL"))
+		} else {
+			notes = append(notes, T("efs.packedNote"))
+		}
 	}
-	a.confirmEFS(note, func() { a.doReplaceEFS(n, data, src) })
+	if need > d.efsFree {
+		notes = append(notes, Tf("efs.willCompact", FormatSize(d.efsReclaim)))
+	}
+	a.confirmEFS(strings.Join(notes, "\n"), func() { a.doReplaceEFS(n, data, src) })
 }
 
-// showEFSNoSpace — не хватает места; правка не выполнялась.
-func (a *App) showEFSNoSpace(n *Node, need, free int) {
-	a.log.Warn("нет места в EFS", "entry", n.Path, "need", need, "free", free)
+// showEFSNoSpace — не помещается даже после уплотнения.
+func (a *App) showEFSNoSpace(n *Node, need int) {
+	d := a.doc
+	a.log.Warn("нет места в EFS", "entry", n.Path, "need", need, "free", d.efsFree, "reclaim", d.efsReclaim)
 	a.setMsg(T("efs.noSpaceTitle"))
-	a.mb.ShowWarning(T("efs.noSpaceTitle"), Tf("efs.noSpace", n.Name, FormatSize(need), FormatSize(free))+"\n"+T("efs.noReclaim"))
+	msg := Tf("efs.noSpacePacked", n.Name, FormatSize(d.efsFree), FormatSize(d.efsReclaim))
+	if need > 0 {
+		msg = Tf("efs.noSpace", n.Name, FormatSize(need), FormatSize(d.efsFree), FormatSize(d.efsReclaim))
+	}
+	a.mb.ShowWarning(T("efs.noSpaceTitle"), msg+"\n"+T("efs.unchanged"))
+}
+
+// cmdCompact — уплотнение образа EFS.
+func (a *App) cmdCompact() {
+	if !a.needDoc() {
+		return
+	}
+	if why := a.compactWhyNot(); why != "" {
+		a.setMsg(Tf("efs.compactOff", why))
+		a.mb.ShowInfo(T("efs.compactTitle"), Tf("efs.compactOff", why))
+		return
+	}
+	msg := Tf("efs.compactAsk", FormatSize(a.doc.efsReclaim)) + "\n\n" + T("efs.proceed")
+	a.mb.ShowSeverity(T("efs.compactTitle"), msg, widget.SeverityWarning, widget.MBYesNo, func(r widget.MessageBoxResult) {
+		if r == widget.MBResultYes {
+			a.efsWarned = true
+			a.doCompact()
+		}
+	})
+}
+
+// compactWhyNot — почему уплотнение недоступно; "" — можно.
+func (a *App) compactWhyNot() string {
+	switch {
+	case !a.isEFS():
+		return T("efs.compactIFS")
+	case !a.doc.Editable():
+		return T("efs.compactRO")
+	case a.doc.efsReclaim <= 0:
+		return T("efs.compactNothing")
+	}
+	return ""
+}
+
+func (a *App) doCompact() {
+	sel := ""
+	if n := a.selectedNode(); n != nil {
+		sel = n.Path
+	}
+	info, err := a.doc.CompactEFS()
+	if err != nil {
+		a.log.Error("уплотнение EFS", "err", err)
+		text := efsErrText(err)
+		a.setMsg(strings.SplitN(text, "\n", 2)[0])
+		a.mb.ShowError(T("efs.compactTitle"), text)
+		return
+	}
+	a.afterEdit(sel)
+	a.log.Info("образ EFS уплотнён", "units", info.Units, "reclaimed", info.Reclaimed,
+		"headers", info.HeadersFreed, "before", info.FreeBefore, "after", info.FreeAfter)
+	a.setMsg(Tf("msg.compacted", len(info.Units), FormatSize(info.FreeAfter-info.FreeBefore), FormatSize(info.FreeBefore), FormatSize(info.FreeAfter)))
 }
 
 // confirmEFS: caveat once per run; extra — per-edit note.
@@ -54,11 +119,14 @@ func (a *App) confirmEFS(extra string, next func()) {
 }
 
 func (a *App) doReplaceEFS(n *Node, data []byte, src string) {
+	x := a.doc.EFSEntry(n.Entry)
+	wasPacked := x != nil && x.Compressed
+	rec := a.doc.efsReclaim // free-space gain of compaction
 	info, err := a.doc.ReplaceEFS(n, data)
 	if err != nil {
 		a.log.Error("замена EFS", "entry", n.Path, "src", src, "err", err)
 		if errors.Is(err, efs.ErrNoSpace) {
-			a.showEFSNoSpace(n, a.doc.EFSNeed(n, len(data)), a.doc.efsFree)
+			a.showEFSNoSpace(n, a.doc.EFSNeed(n, len(data)))
 			return
 		}
 		text := efsErrText(err)
@@ -68,12 +136,22 @@ func (a *App) doReplaceEFS(n *Node, data []byte, src string) {
 	}
 	a.afterEdit(n.Path)
 	a.log.Info("файл EFS заменён", "entry", n.Path, "src", src, "old", info.OldSize, "new", info.NewSize,
-		"inPlace", info.InPlace, "added", info.NewExtents, "freed", info.FreedExtents, "units", info.UnitsTouched)
+		"inPlace", info.InPlace, "added", info.NewExtents, "freed", info.FreedExtents, "units", info.UnitsTouched,
+		"compacted", info.Compacted, "reclaimed", info.Reclaimed, "recompressed", info.Recompressed)
+	msg := Tf("msg.efsReplaced", n.Name, FormatSize(info.OldSize), FormatSize(info.NewSize), info.NewExtents, info.FreedExtents)
 	if info.InPlace {
-		a.setMsg(Tf("msg.efsInPlace", n.Name, FormatSize(info.NewSize)))
-	} else {
-		a.setMsg(Tf("msg.efsReplaced", n.Name, FormatSize(info.OldSize), FormatSize(info.NewSize), info.NewExtents, info.FreedExtents))
+		msg = Tf("msg.efsInPlace", n.Name, FormatSize(info.NewSize))
 	}
+	switch {
+	case info.Recompressed:
+		msg += ", " + T("msg.efsRepacked")
+	case wasPacked:
+		msg += ", " + T("msg.efsUnpacked")
+	}
+	if info.Compacted {
+		msg += ", " + Tf("msg.efsWithCompact", FormatSize(rec))
+	}
+	a.setMsg(msg)
 }
 
 // efsErrText — понятный текст ошибки библиотеки.

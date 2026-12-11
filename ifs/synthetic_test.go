@@ -649,27 +649,31 @@ func TestChecksumRegion(t *testing.T) {
 func TestLenientStartupHeader(t *testing.T) {
 	opts := ParseOptions{LenientStartupHeader: true}
 
+	strict := ParseOptions{StrictStartupHeader: true}
+
 	data := buildImage(eLE, tcNone)
 	for i := 50; i < 64; i++ {
 		data[i] = 0xAA
 	}
-	_, err := ParseStartupHeader(data, 0)
+	_, err := ParseStartupHeaderStrict(data, 0)
 	wantIs(t, err, ErrBadStartupHeaderZeros)
-	if _, err := Parse(data); err == nil {
+	if _, err := ParseWithOptions(data, strict); err == nil {
 		t.Fatal("strict Parse accepted damaged header")
 	}
 	if _, err := ParseImagefs(data); err != nil {
 		t.Fatalf("ParseImagefs: %v", err)
 	}
-	if _, _, ok := FindStartupHeader(data); ok {
-		t.Fatal("strict find accepted")
+	if _, _, ok := FindStartupHeader(data); !ok {
+		t.Fatal("default find rejected reserved bytes")
 	}
-	img, err := ParseWithOptions(data, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(img.Entries) != 10 {
-		t.Fatal("entries")
+	for _, o := range []ParseOptions{{}, opts, {LenientStartupHeader: true, StrictStartupHeader: true}} {
+		img, err := ParseWithOptions(data, o)
+		if err != nil {
+			t.Fatalf("%+v: %v", o, err)
+		}
+		if len(img.Entries) != 10 || img.Startup.Zero0 != 0xAAAA || img.Startup.Reserved[2] != 0xAAAAAAAA {
+			t.Fatalf("%+v: startup %+v", o, img.Startup)
+		}
 	}
 
 	data = buildImage(eLE, tcNone)

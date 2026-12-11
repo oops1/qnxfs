@@ -37,6 +37,7 @@ type builder struct {
 	maxLogi  uint16
 	rootPtr  ExtPtr
 	maxChunk int
+	noECC    bool // leave header ECC erased
 }
 
 // newBuilder lays out physical units; logi[i]==0 erased, 0xffff spare.
@@ -172,7 +173,9 @@ type node struct {
 	content  []byte
 	kids     []*node
 	deleted  bool
-	empty    bool // zero-size placeholder dirent
+	empty    bool   // zero-size placeholder dirent
+	stub     bool   // empty dir-type extent as data (fifo)
+	pre      ExtPtr // prebuilt data chain
 	ptr      ExtPtr
 	dataPtrs []ExtPtr
 }
@@ -197,6 +200,10 @@ func (b *builder) build(n *node) ExtPtr {
 		}
 	} else if len(n.content) > 0 {
 		first = b.data(n.content)
+	} else if !n.pre.IsNull() {
+		first = n.pre
+	} else if n.stub {
+		first = b.add(ExtDir, nil)
 	}
 	n.ptr = b.add(ExtDir, b.dirent(n.name, n.mode, first))
 	if n.deleted {
@@ -260,8 +267,10 @@ func (b *builder) bytes() []byte {
 			o.PutUint16(hb[26:], next.Index)
 			o.PutUint16(hb[28:], supr.Logical)
 			o.PutUint16(hb[30:], supr.Index)
-			ecc := HeaderECC(hb)
-			copy(hb[12:15], ecc[:])
+			if !b.noECC {
+				ecc := HeaderECC(hb)
+				copy(hb[12:15], ecc[:])
+			}
 		}
 		out = append(out, u.buf...)
 	}

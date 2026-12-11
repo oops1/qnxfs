@@ -140,7 +140,8 @@ type Image struct {
 	Mountpoint string
 	Entries    []Entry
 	Omitted    []Omitted
-	Trailing   int // bytes after the last whole unit
+	Trailing   int  // bytes after the last whole unit
+	HasECC     bool // headers carry ECC (some images do not)
 
 	data     []byte
 	limits   Limits
@@ -153,6 +154,8 @@ type Image struct {
 	steps    int
 	maxStep  int
 	bootUnit int
+	maxExt   int // largest data extent to write
+	reserve  int // header slots to leave free per unit
 }
 
 // Detect cheaply checks for a flash filesystem at offset 0.
@@ -197,6 +200,11 @@ func ParseWithLimits(data []byte, l Limits) (*Image, error) {
 		img.placeText(&img.Units[i])
 		img.base[i] = img.nheads
 		img.nheads += len(img.Units[i].Heads)
+		for hi := range img.Units[i].Heads {
+			if img.Units[i].Heads[hi].ECC != noECC {
+				img.HasECC = true
+			}
+		}
 	}
 	img.classifyUnits(uint16(pow2))
 	img.refd = make([]bool, img.nheads)
@@ -205,6 +213,7 @@ func ParseWithLimits(data []byte, l Limits) (*Image, error) {
 	if err := img.walkRoot(); err != nil {
 		return nil, err
 	}
+	img.maxExt, img.reserve = img.conventions()
 	return img, nil
 }
 

@@ -97,7 +97,7 @@ func TestEFSExtractAll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Files != 5 || st.Skipped != 1 || st.Failed != 0 || st.Rejected != 0 {
+	if st.Files != 6 || st.Skipped != 1 || st.Failed != 0 || st.Rejected != 0 {
 		t.Errorf("итог: %+v", st)
 	}
 	got, err := os.ReadFile(filepath.Join(dest, "etc", "settings.conf"))

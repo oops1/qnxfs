@@ -5,6 +5,7 @@ import (
 
 	"github.com/oops1/qnxfs/efs"
 	"github.com/oops1/qnxfs/lzo"
+	"github.com/oops1/qnxfs/ucl"
 )
 
 // Синтетический флеш-образ EFS: little-endian, блоки 4 КиБ.
@@ -36,6 +37,7 @@ type efsBuilder struct {
 	cur    uint16
 	maxL   uint16
 	root   efs.ExtPtr
+	noECC  bool // headers without ECC (all FF)
 }
 
 // EFSNode — узел дерева демо-образа EFS.
@@ -45,6 +47,7 @@ type EFSNode struct {
 	Data     []byte
 	Kids     []*EFSNode
 	Compress bool
+	UCL      bool // UCL instead of LZO
 }
 
 // newEFSBuilder: logi[i] — логический номер, 0xffff — запасной.
@@ -162,7 +165,7 @@ func (b *efsBuilder) build(n *EFSNode) efs.ExtPtr {
 	} else if len(n.Data) > 0 {
 		data := n.Data
 		if n.Compress {
-			data = inflatorLZO(data, 1024)
+			data = inflatorPack(data, 1024, n.UCL)
 		}
 		first = b.data(data)
 	}
@@ -218,25 +221,33 @@ func (b *efsBuilder) bytes() []byte {
 			le.PutUint16(hb[26:], next.Index)
 			le.PutUint16(hb[28:], supr.Logical)
 			le.PutUint16(hb[30:], supr.Index)
-			ecc := efs.HeaderECC(hb)
-			copy(hb[12:15], ecc[:])
+			if !b.noECC {
+				ecc := efs.HeaderECC(hb)
+				copy(hb[12:15], ecc[:])
+			}
 		}
 		out = append(out, u.buf...)
 	}
 	return out
 }
 
-// inflatorLZO упаковывает данные в формат inflator.
-func inflatorLZO(content []byte, blk int) []byte {
+// inflatorPack упаковывает данные в формат inflator.
+func inflatorPack(content []byte, blk int, useUCL bool) []byte {
 	out := make([]byte, 16)
 	copy(out, efs.InflatorSignature)
 	le.PutUint32(out[8:], uint32(len(content)))
 	le.PutUint16(out[12:], uint16(blk))
 	out[14] = efs.CompressLZO
+	if useUCL {
+		out[14] = efs.CompressUCL
+	}
 	var prevNext, prevU uint16
 	for len(content) > 0 {
 		n := min(len(content), blk)
 		c := lzo.Compress(content[:n])
+		if useUCL {
+			c = ucl.CompressNRV2B(content[:n])
+		}
 		h := make([]byte, 8)
 		next := uint16(len(c) + 8)
 		le.PutUint16(h, prevNext)
@@ -247,12 +258,23 @@ func inflatorLZO(content []byte, blk int) []byte {
 		prevNext, prevU = next, uint16(n)
 		content = content[n:]
 	}
+	if useUCL {
+		end := make([]byte, 8)
+		le.PutUint16(end, prevNext)
+		le.PutUint16(end[4:], prevU)
+		out = append(out, end...)
+	}
 	return out
 }
 
 // BuildEFS собирает флеш-образ из дерева root.
 func BuildEFS(root *EFSNode, logi []uint16) []byte {
+	return buildEFS(root, logi, false)
+}
+
+func buildEFS(root *EFSNode, logi []uint16, noECC bool) []byte {
 	b := newEFSBuilder(logi)
+	b.noECC = noECC
 	b.root = b.build(root)
 	return b.bytes()
 }
@@ -272,6 +294,8 @@ func DemoEFSTree() *EFSNode {
 	}
 	packed := file("settings.conf", 0o644, []byte(DemoEFSText()))
 	packed.Compress = true
+	defaults := file("defaults.ucl", 0o644, []byte(strings.Repeat("ключ = значение по умолчанию\n", 40)))
+	defaults.Compress, defaults.UCL = true, true
 	return dir("/mnt/flash",
 		dir("bin",
 			file("tool", 0o755, demoBinary(1800, 5)),
@@ -281,6 +305,7 @@ func DemoEFSTree() *EFSNode {
 			file("motd", 0o644, []byte("Демо-образ флеш-файловой системы QNX.\nТолько чтение.\n")),
 			file("hosts", 0o644, []byte("127.0.0.1 localhost\n")),
 			packed,
+			defaults,
 		),
 		dir("lib", file("libdemo.so.1", 0o755, demoBinary(1200, 6))),
 		dir("tmp"),
@@ -289,5 +314,12 @@ func DemoEFSTree() *EFSNode {
 
 // DemoEFS — встроенный флеш-образ: 6 блоков, один запасной.
 func DemoEFS() []byte {
-	return BuildEFS(DemoEFSTree(), []uint16{1, 2, 3, 4, 5, efsNull})
+	return BuildEFS(DemoEFSTree(), demoEFSUnits)
+}
+
+var demoEFSUnits = []uint16{1, 2, 3, 4, 5, efsNull}
+
+// DemoEFSNoECC — тот же образ без ECC в заголовках.
+func DemoEFSNoECC() []byte {
+	return buildEFS(DemoEFSTree(), demoEFSUnits, true)
 }

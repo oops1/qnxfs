@@ -819,7 +819,7 @@ func (a *App) showDir(n *Node, sel string) {
 		items = append(items, &Row{Name: "..", Type: T("row.up"), Icon: IconFolderOpen, node: n.Parent, up: true})
 	}
 	for _, c := range nodes {
-		if c.Path == sel {
+		if selIdx < 0 && c.Path == sel {
 			selIdx = len(items)
 		}
 		items = append(items, a.rowFor(c))
@@ -1250,6 +1250,9 @@ func (a *App) extractAllTo(dir string) {
 			}
 			a.log.Info("извлечение", "dir", dir, "files", st.Files, "skipped", st.Skipped, "rejected", st.Rejected, "failed", st.Failed)
 			msg := Tf("extract.summary", st.Files, HumanSize(int(st.Bytes)), st.Dirs, st.Skipped)
+			if st.Renamed > 0 {
+				msg += Tf("extract.renamed", st.Renamed)
+			}
 			if st.Rejected > 0 {
 				msg += Tf("extract.rejected", st.Rejected, strings.Join(st.RejectedExamples, ", "))
 			}
