@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/oops1/qnxfs/efs"
@@ -53,9 +54,31 @@ func (d *Document) openEFS() error {
 		return err
 	}
 	d.Format = FormatEFS
+	d.ReadOnly = ErrEFSReadOnly
+	if ed, eerr := openEFSEditor(d.container); eerr == nil && ed.Image() != nil {
+		d.eed, img = ed, ed.Image()
+		d.container = ed.Bytes()
+	} else {
+		d.eedErr = eerr
+	}
+	d.setEFSImage(img)
+	return nil
+}
+
+// openEFSEditor страхует от паники редактора.
+func openEFSEditor(data []byte) (ed *efs.Editor, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			ed, err = nil, Errf("err.editorPanic", r)
+		}
+	}()
+	return efs.OpenEditor(data)
+}
+
+// setEFSImage перестраивает модель по разобранному образу.
+func (d *Document) setEFSImage(img *efs.Image) {
 	d.efs = img
 	d.efsStats = img.Stats()
-	d.ReadOnly = ErrEFSReadOnly
 	d.entries = make([]qnxifs.Entry, 0, len(img.Entries)+1)
 	src := make([]*efs.Entry, 0, len(img.Entries)+1)
 	src = append(src, &img.Root)
@@ -71,7 +94,92 @@ func (d *Document) openEFS() error {
 	}
 	d.heads = map[*qnxifs.Entry][]byte{}
 	d.Tree = BuildTree(d.entries)
+}
+
+// EFSWhyNot — почему файл EFS нельзя заменить; "" — можно.
+func (d *Document) EFSWhyNot(e *qnxifs.Entry) string {
+	x := d.EFSEntry(e)
+	switch {
+	case x == nil || x.Kind != efs.KindFile:
+		return "efs.notFile"
+	case x.Compressed:
+		return "efs.compressed"
+	case d.eed == nil:
+		return "efs.noEditor"
+	}
+	return ""
+}
+
+// ReplaceSameSize переписывает содержимое файла EFS того же размера.
+func (d *Document) ReplaceSameSize(n *Node, content []byte) (extents int, err error) {
+	if d.eed == nil {
+		return 0, Errf("err.efsNoEditor", d.eedErr)
+	}
+	x := d.EFSEntry(n.Entry)
+	if x == nil {
+		return 0, efs.ErrNotFile
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = Errf("err.editorPanic", r)
+		}
+	}()
+	if err := d.eed.ReplaceSameSize(x.Path, content); err != nil {
+		return 0, err
+	}
+	d.modified = true
+	d.container = d.eed.Bytes()
+	if img := d.eed.Image(); img != nil {
+		d.setEFSImage(img)
+	}
+	if nx := d.EFSEntry(d.findEntry(n.Path)); nx != nil {
+		return len(nx.Extents), nil
+	}
+	return len(x.Extents), nil
+}
+
+// findEntryFor — общая запись для записи EFS.
+func (d *Document) findEntryFor(x *efs.Entry) *qnxifs.Entry {
+	for e, v := range d.ext {
+		if v == x {
+			return e
+		}
+	}
 	return nil
+}
+
+func (d *Document) findEntry(path string) *qnxifs.Entry {
+	if n := d.Tree.Find(path); n != nil {
+		return n.Entry
+	}
+	return nil
+}
+
+// PadWithSpaces дополняет repl пробелами до size байт.
+// Только для текста и только если repl короче.
+func PadWithSpaces(orig, repl []byte, size int) ([]byte, bool) {
+	if len(repl) >= size || !IsText(orig) || !IsText(repl) {
+		return nil, false
+	}
+	nl := len(orig) > 0 && orig[len(orig)-1] == '\n'
+	body := repl
+	if nl && len(body) > 0 && body[len(body)-1] == '\n' {
+		body = body[:len(body)-1]
+	}
+	out := make([]byte, 0, size)
+	out = append(out, body...)
+	pad := size - len(body)
+	if nl {
+		pad--
+	}
+	if pad < 0 {
+		return nil, false
+	}
+	out = append(out, bytes.Repeat([]byte{' '}, pad)...)
+	if nl {
+		out = append(out, '\n')
+	}
+	return out, true
 }
 
 // efsToEntry переводит запись EFS в общую модель.
@@ -139,8 +247,8 @@ func (d *Document) Mountpoint() string {
 	return d.img.Header.Mountpoint
 }
 
-// Editable — правки возможны.
-func (d *Document) Editable() bool { return d.ed != nil }
+// Editable — правки возможны (у EFS — замена того же размера).
+func (d *Document) Editable() bool { return d.ed != nil || d.eed != nil }
 
 // ReadEntry читает содержимое файловой записи.
 func (d *Document) ReadEntry(e *qnxifs.Entry) ([]byte, error) {

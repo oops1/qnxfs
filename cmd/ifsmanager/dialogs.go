@@ -15,25 +15,34 @@ import (
 )
 
 // registerFonts подключает системные шрифты, если есть.
-func registerFonts(eng *engine.Engine) (mono string) {
+func registerFonts(eng *engine.Engine) (f fontSet) {
 	eng.RegisterFont("GoMono", gomono.TTF)
-	mono = "GoMono"
+	f.mono = "GoMono"
 	dir := os.Getenv("WINDIR")
 	if dir == "" {
 		return
 	}
 	fonts := filepath.Join(dir, "Fonts")
-	if eng.RegisterFontFile("Consolas", filepath.Join(fonts, "consola.ttf")) == nil {
-		mono = "Consolas"
+	reg := func(name, file string) bool { return eng.RegisterFontFile(name, filepath.Join(fonts, file)) == nil }
+	// Consolas раньше Cascadia: та переменная, движок берёт базовое начертание.
+	switch {
+	case reg("Consolas", "consola.ttf"):
+		f.mono = "Consolas"
+	case reg("CascadiaMono", "CascadiaMono.ttf"):
+		f.mono = "CascadiaMono"
 	}
-	if eng.RegisterFontFile("SegoeUI", filepath.Join(fonts, "segoeui.ttf")) == nil {
+	if reg("SegoeUI", "segoeui.ttf") {
 		eng.SetDefaultFont("SegoeUI")
+		reg("SegoeUI-Bold", "segoeuib.ttf")
+		if reg("SegoeUI-Semibold", "seguisb.ttf") {
+			f.semi = "SegoeUI-Semibold"
+		}
 	}
 	return
 }
 
 // dialogFrame — тянущийся диалог: шапка, содержимое, кнопка «Закрыть».
-func (a *App) dialogFrame(title, header string, content widget.Widget, w, h int) *widget.Dialog {
+func (a *App) dialogFrame(title, header string, content widget.Widget, w, h int) (*widget.Dialog, *widget.Button) {
 	dlg := widget.NewDialog(title, w, h)
 	dlg.SetResizable(true)
 	dlg.SetMinSize(420, 300)
@@ -44,28 +53,39 @@ func (a *App) dialogFrame(title, header string, content widget.Widget, w, h int)
 			continue
 		}
 		lbl := widget.NewLabel(line, widget.CurrentTheme().LabelText)
-		lbl.Bold = i == 0
+		if i == 0 {
+			lbl.FontName = a.fonts.semi
+			lbl.Bold = a.fonts.semi == ""
+		}
 		lbl.Muted = i > 0
-		lbl.PaddingY = 3
+		lbl.PaddingX, lbl.PaddingY = 16, 4
 		lbl.SetDock(widget.DockTop)
-		lbl.SetBounds(image.Rect(0, 0, w, 24))
+		lbl.SetBounds(image.Rect(0, 0, w, 26))
 		dock.AddChild(lbl)
 	}
 	buttons := widget.NewStackPanel(widget.OrientationHorizontal)
 	buttons.SetDock(widget.DockBottom)
-	buttons.SetBounds(image.Rect(0, 0, w, 44))
-	buttons.Padding = 6
+	buttons.SetBounds(image.Rect(0, 0, w, 64))
+	buttons.Padding = 16
 	buttons.AddStretch()
-	closeBtn := widget.NewWin10AccentButton(T("dlg.close"))
-	closeBtn.SetBounds(image.Rect(0, 0, 110, 32))
+	closeBtn := widget.NewButton(T("dlg.close"))
+	closeBtn.SetBounds(image.Rect(0, 0, 120, 32))
 	closeBtn.OnClick = func() { a.eng.CloseModal(dlg) }
 	buttons.AddChild(closeBtn)
 	dock.AddChild(buttons)
-	dock.AddChild(content)
+	dock.AddChild(newInset(content, 16, 8, 16, 0))
 
 	dlg.DefaultAction = func() { a.eng.CloseModal(dlg) }
 	dlg.SetContent(dock)
-	return dlg
+	return dlg, closeBtn
+}
+
+// showDialog показывает диалог; primary — основная кнопка.
+func (a *App) showDialog(dlg *widget.Dialog, primary *widget.Button) {
+	a.eng.ShowModal(dlg)
+	if primary != nil {
+		accent(primary) // тема модального окна сбрасывает цвета
+	}
 }
 
 // viewNode открывает просмотр файла.
@@ -103,12 +123,15 @@ func (a *App) viewNode(n *Node) {
 	if cw, ch := a.eng.CanvasSize(); cw < w+40 || ch < h+40 {
 		w, h = min(w, cw-40), min(h, ch-40)
 	}
-	dlg := a.dialogFrame(Tf("view.title", n.Name), header, tb, w, h)
-	a.eng.ShowModal(dlg)
+	dlg, primary := a.dialogFrame(Tf("view.title", n.Name), header, tb, w, h)
+	a.showDialog(dlg, primary)
 	a.eng.SetFocus(tb)
 }
 
-type propRow struct{ Name, Value string }
+type propRow struct {
+	Name, Value string
+	Sec         bool // заголовок раздела
+}
 
 // cmdProperties показывает свойства образа.
 func (a *App) cmdProperties() {
@@ -121,8 +144,8 @@ func (a *App) cmdProperties() {
 	}
 	img := a.doc.Image()
 	var rows []any
-	sec := func(s string) { rows = append(rows, &propRow{Name: "▌ " + s}) }
-	add := func(k string, v any) { rows = append(rows, &propRow{Name: "    " + k, Value: fmt.Sprint(v)}) }
+	sec := func(s string) { rows = append(rows, &propRow{Name: s, Sec: true}) }
+	add := func(k string, v any) { rows = append(rows, &propRow{Name: k, Value: fmt.Sprint(v)}) }
 	hex := func(v uint32) string { return fmt.Sprintf("0x%08X", v) }
 	sum := func(c qnxifs.Checksums, ok bool) string {
 		if !ok {
@@ -240,17 +263,62 @@ func (a *App) showProps(title string, rows []any) {
 	g.Grid.IsReadOnly = true
 	g.Grid.CanUserSortColumns = false
 	g.Grid.RowHeight = rowHeight
-	c1 := datagrid.NewTextColumn(T("col.param"), "Name")
-	c1.SetWidth(datagrid.PixelWidth(280))
-	c2 := datagrid.NewTextColumn(T("col.value"), "Value")
+	g.Grid.HeaderHeight = 32
+	c1 := datagrid.NewTemplateColumn(T("col.param"), a.drawPropName)
+	c1.SetWidth(datagrid.PixelWidth(260))
+	c2 := datagrid.NewTemplateColumn(T("col.value"), a.drawPropValue)
 	c2.SetWidth(datagrid.StarWidth(1))
 	g.Grid.AddColumn(c1)
 	g.Grid.AddColumn(c2)
 	g.Grid.SetItemsSource(datagrid.NewObservableCollectionFrom(rows))
-	dlg := a.dialogFrame(title, "", g, 860, 620)
-	a.eng.ShowModal(dlg)
+	g.Grid.GridLineColor = mix(a.pal().border, g.Grid.Background, 0.55)
+	h := 16 + 32 + rowHeight*len(rows) + 2 + 16 + 56 + 40
+	if _, ch := a.eng.CanvasSize(); h > ch-40 {
+		h = ch - 40
+	}
+	dlg, primary := a.dialogFrame(title, "", &fontGrid{DataGridWidget: g, slot: &a.textCtx}, 860, max(h, 300))
+	a.showDialog(dlg, primary)
 	a.eng.SetFocus(g)
 }
+
+// drawPropName — раздел полужирным с акцентной чертой.
+func (a *App) drawPropName(c datagrid.CellDrawContext) {
+	row, ok := c.Item.(*propRow)
+	if !ok {
+		return
+	}
+	r := c.Rect
+	if row.Sec {
+		c.DrawCtx.FillRect(r.Min.X+6, r.Min.Y+7, 3, r.Dy()-14, widget.CurrentTheme().Accent)
+		drawFont(a.cellCtx(c.DrawCtx), row.Name, r.Min.X+16, cellTextY(r), c.FontSize, a.fonts.semi, c.TextColor)
+		return
+	}
+	text := datagrid.EllipsizeText(c.DrawCtx, row.Name, r.Dx()-32, c.FontSize)
+	c.DrawCtx.DrawTextSize(text, r.Min.X+24, cellTextY(r), c.FontSize, c.TextColor)
+}
+
+// drawPropValue — числа и коды моноширинным шрифтом.
+func (a *App) drawPropValue(c datagrid.CellDrawContext) {
+	row, ok := c.Item.(*propRow)
+	if !ok || row.Value == "" {
+		return
+	}
+	r := c.Rect
+	font, pt := "", c.FontSize
+	if numericText(row.Value) {
+		font, pt = a.mono, pt-1
+	}
+	ctx := a.cellCtx(c.DrawCtx)
+	text := ellipsize(ctx, row.Value, r.Dx()-16, pt, font)
+	y := cellTextY(r)
+	if font != "" {
+		y += 2 // моноширинный мельче на пункт
+	}
+	drawFont(ctx, text, r.Min.X+8, y, pt, font, c.TextColor)
+}
+
+// numericText — значение начинается с цифры.
+func numericText(s string) bool { return s != "" && s[0] >= '0' && s[0] <= '9' }
 
 func yesNo(v bool) string {
 	if v {
@@ -274,8 +342,8 @@ func (a *App) cmdEntryProperties() {
 // entryProperties показывает свойства записи.
 func (a *App) entryProperties(n *Node) {
 	var rows []any
-	sec := func(s string) { rows = append(rows, &propRow{Name: "▌ " + s}) }
-	add := func(k string, v any) { rows = append(rows, &propRow{Name: "    " + k, Value: fmt.Sprint(v)}) }
+	sec := func(s string) { rows = append(rows, &propRow{Name: s, Sec: true}) }
+	add := func(k string, v any) { rows = append(rows, &propRow{Name: k, Value: fmt.Sprint(v)}) }
 	cl := a.classOf(n)
 	sec(T("sec.entry"))
 	add(T("p.path"), DisplayPath(n.Path))

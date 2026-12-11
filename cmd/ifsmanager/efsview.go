@@ -26,7 +26,14 @@ func (a *App) efsStatus() string {
 	if mp := img.Mountpoint; mp != "" {
 		parts = append(parts, Tf("st.mount", mp))
 	}
-	parts = append(parts, T("st.readOnly"))
+	if d.Editable() {
+		parts = append(parts, T("st.sameSize"))
+	} else {
+		parts = append(parts, T("st.readOnly"))
+	}
+	if d.Dirty() {
+		parts = append(parts, T("st.modified"))
+	}
 	return strings.Join(parts, "  ·  ")
 }
 
@@ -35,8 +42,8 @@ func (a *App) efsProperties() {
 	d := a.doc
 	img, st := d.EFS(), d.efsStats
 	var rows []any
-	sec := func(s string) { rows = append(rows, &propRow{Name: "▌ " + s}) }
-	add := func(k string, v any) { rows = append(rows, &propRow{Name: "    " + k, Value: fmt.Sprint(v)}) }
+	sec := func(s string) { rows = append(rows, &propRow{Name: s, Sec: true}) }
+	add := func(k string, v any) { rows = append(rows, &propRow{Name: k, Value: fmt.Sprint(v)}) }
 	bytesH := func(n int) string { return Tf("bytes", FormatSize(n)) + " (" + HumanSize(n) + ")" }
 
 	sec(T("sec.file"))
@@ -146,6 +153,11 @@ func (a *App) efsEntryRows(x *efs.Entry, add func(string, any)) {
 		} else {
 			add(T("p.compKind"), T("p.notCompressed"))
 		}
+	}
+	if why := a.doc.EFSWhyNot(a.doc.findEntryFor(x)); why == "" {
+		add(T("p.replaceable"), T("p.replaceYes"))
+	} else {
+		add(T("p.replaceable"), Tf("p.replaceNo", T(why)))
 	}
 	add(T("p.extentN"), len(x.Extents))
 	add(T("p.firstExtent"), x.First)
