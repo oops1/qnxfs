@@ -683,3 +683,45 @@ func TestCLIIFSScriptMv(t *testing.T) {
 		t.Fatalf("efs: %d %s", code, errs)
 	}
 }
+
+func TestCLIIFSBootGuard(t *testing.T) {
+	dir := t.TempDir()
+	img := buildImage([]tEntry{
+		{path: "", mode: 0o040755},
+		{path: "bin", mode: 0o040755},
+		{path: "bin/kern", mode: 0o100755, data: []byte("kernel-bytes")},
+		{path: "boot.script", mode: 0o100644, data: []byte{0, 0, 0, 0}},
+		{path: "bin/other", mode: 0o100755, data: []byte("other")},
+	})
+	le.PutUint32(img[20:], 3) // boot_ino
+	le.PutUint32(img[36:], 4) // script_ino
+	le.PutUint32(img[len(img)-4:], qnxifs.ChecksumRegion(img[:len(img)-4], qnxifs.LittleEndian))
+	image := filepath.Join(dir, "b.ifs")
+	if err := os.WriteFile(image, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out := out2(t, "info", image); !strings.Contains(out, "boot program:     /bin/kern") {
+		t.Fatalf("info:\n%s", out)
+	}
+	big := filepath.Join(dir, "big")
+	same := filepath.Join(dir, "same")
+	os.WriteFile(big, bytes.Repeat([]byte("x"), 100), 0o644)
+	os.WriteFile(same, []byte("KERNEL-BYTES"), 0o644)
+	for _, args := range [][]string{
+		{"rm", image, "bin/kern"},
+		{"rm", "-r", image, "bin"},
+		{"rm", image, "bin/other", "boot.script"},
+		{"replace", image, "bin/kern", big},
+	} {
+		_, errs, code := runCLI(t, args...)
+		if code == 0 || !strings.Contains(errs, "boot entry is protected") || !strings.Contains(errs, "-force-boot") {
+			t.Fatalf("%v: %d %s", args, code, errs)
+		}
+	}
+	if !bytes.Equal(mustRead(t, image), img) {
+		t.Fatal("refused edit wrote the image")
+	}
+	out2(t, "replace", "-no-backup", image, "bin/kern", same)
+	out2(t, "mv", "-no-backup", image, "bin/kern", "kern2")
+	out2(t, "rm", "-no-backup", "-force-boot", image, "kern2", "boot.script")
+}

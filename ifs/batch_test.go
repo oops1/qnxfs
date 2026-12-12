@@ -292,6 +292,7 @@ func TestBatchRandom(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := newXorshift(uint64(len(c.name))*7907 + 11)
 			ed := c.fx.editor(t)
+			ed.AllowBootEdits(true)
 			m := newModel(c.fx, c.ent)
 			size0 := ed.Image().Header.ImageSize
 			steps := 320

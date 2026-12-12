@@ -16,6 +16,7 @@ func cmdMv(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	var ro qnxifs.RenameOptions
 	flags, err := cmdFlags("mv", args, sel, stderr, func(fs *flag.FlagSet) {
 		o.register(fs)
+		o.registerBoot(fs)
 		fs.BoolVar(&ro.UpdateScript, "script", false, "IFS: update paths in the boot script")
 		fs.BoolVar(&ro.UpdateTextFiles, "text", false, "IFS: update paths in text scripts in the image")
 		fs.BoolVar(&ro.DryRun, "n", false, "IFS: list path references, change nothing")
@@ -27,7 +28,7 @@ func cmdMv(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		return usageError("expected IMAGE SRC DST")
 	}
 	image, src, dst := flags.Arg(0), strings.Trim(flags.Arg(1), "/"), strings.Trim(flags.Arg(2), "/")
-	if ied, ok, err := loadIFS(image, sel); err != nil || ok {
+	if ied, ok, err := loadIFS(image, sel, &o); err != nil || ok {
 		if err != nil {
 			return err
 		}

@@ -78,6 +78,7 @@ func cmdAdd(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	var recursive bool
 	flags, err := cmdFlags("add", args, sel, stderr, func(fs *flag.FlagSet) {
 		o.register(fs)
+		o.registerBoot(fs)
 		a.register(fs)
 		fs.BoolVar(&recursive, "r", false, "add a local directory tree (files and directories)")
 		fs.BoolVar(&a.compress, "z", false, "store files UCL-compressed when that saves space")
@@ -100,7 +101,7 @@ func cmdAdd(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		}
 		return fmt.Errorf("%s is a directory (use -r)", local)
 	}
-	if ied, ok, err := loadIFS(image, sel); err != nil || ok {
+	if ied, ok, err := loadIFS(image, sel, &o); err != nil || ok {
 		if err != nil {
 			return err
 		}
@@ -205,7 +206,7 @@ func cmdMkdir(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if ied, ok, err := loadIFS(image, sel); err != nil || ok {
+	if ied, ok, err := loadIFS(image, sel, &o); err != nil || ok {
 		if err != nil {
 			return err
 		}

@@ -21,13 +21,13 @@ const usage = `usage:
   qnxfs [-format F] [-image N] ls      [-image N] IMAGE
   qnxfs [-format F] [-image N] cat     [-image N] [-raw] IMAGE PATH
   qnxfs [-format F] [-image N] extract [-image N] IMAGE DIR
-  qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] IMAGE PATH...
-  qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] [-elf E] IMAGE PATH FILE
+  qnxfs [-format F] [-image N] rm      [-image N] [-r] [-o OUT] [-no-backup] [-force-boot] IMAGE PATH...
+  qnxfs [-format F] [-image N] replace [-image N] [-o OUT] [-no-backup] [-elf E] [-force-boot] IMAGE PATH FILE
   qnxfs             [-image N] mark    [-image N] [-o OUT] [-no-backup] [-kind K] [-version N] [-raw W] IMAGE
   qnxfs [-format F]            compact [-o OUT] [-no-backup] IMAGE
-  qnxfs [-format F] [-image N] add     [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-elf E] [-r] IMAGE DEST LOCAL
+  qnxfs [-format F] [-image N] add     [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-z] [-elf E] [-r] [-force-boot] IMAGE DEST LOCAL
   qnxfs [-format F] [-image N] mkdir   [-image N] [-o OUT] [-no-backup] [-mode M] [-uid N] [-gid N] [-p] IMAGE PATH
-  qnxfs [-format F] [-image N] mv      [-image N] [-o OUT] [-no-backup] [-script] [-text] [-n] IMAGE SRC DST
+  qnxfs [-format F] [-image N] mv      [-image N] [-o OUT] [-no-backup] [-script] [-text] [-n] [-force-boot] IMAGE SRC DST
   qnxfs             [-image N] script  [-image N] IMAGE
 
 -format auto|ifs|efs selects the image format (default auto: EFS flash
@@ -56,6 +56,10 @@ auto processes ELF files of the image's machine and stores the rest raw.
 mark (IFS only) prints the image mark kept by some boot loaders in the
 startup header; -kind application|emergency|none, -version N or -raw W
 (whole word) set it. Only the mark and the checksum words change.
+The boot program (procnto) is bound by mkifs to its address in the
+image: replace accepts only a file bound to the same addresses that
+fits in place, rm refuses it and the boot script, and -elf never
+processes it. -force-boot (rm, replace, add, mv) lifts the first two.
 IFS edits write the whole file back. Flags go before positional arguments.
 PATH may omit the leading "/" (Git Bash rewrites /etc/... into a Windows path).
 `
@@ -298,6 +302,9 @@ func cmdInfo(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if c, ok := img.ImageChecksum(); ok {
 		fmt.Fprintf(w, "  checksum:       %s\n", checksumText(c))
 	}
+	if ed, err := qnxifs.NewEditor(img); err == nil {
+		printBoot(w, ed)
+	}
 	counts := map[qnxifs.EntryKind]int{}
 	for _, e := range img.Entries {
 		counts[e.Kind]++
@@ -310,6 +317,20 @@ func cmdInfo(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(w, "\nomitted dirents:  %d\n", len(img.Omitted))
 	return nil
+}
+
+// printBoot lists boot entries and their bound addresses.
+func printBoot(w io.Writer, ed *qnxifs.Editor) {
+	for _, e := range ed.BootEntries() {
+		fmt.Fprintf(w, "boot program:     /%s, ino %#x, offset %#x, %d bytes\n", e.Path, e.Ino, e.Offset, e.Size)
+		for i, sl := range ed.BootSlots(&e) {
+			note := ""
+			if sl.Formula {
+				note = ", at its image address"
+			}
+			fmt.Fprintf(w, "  segment %d:      file %#x, paddr %#x, vaddr %#x, size %#x%s\n", i, sl.Offset, sl.Paddr, sl.Vaddr, sl.Filesz, note)
+		}
+	}
 }
 
 // slackText describes room for growth before following data.
@@ -439,6 +460,15 @@ func safePath(dir, p string) (string, error) {
 
 // pathHint explains MSYS path rewriting on lookup failures.
 func pathHint(err error, p string) error {
+	if errors.Is(err, qnxifs.ErrBootEntry) {
+		switch m := err.Error(); {
+		case strings.Contains(m, "ELF-processed"):
+		case strings.Contains(m, "boot script"):
+			return fmt.Errorf("%w (the image does not start without it; -force-boot overrides)", err)
+		default:
+			return fmt.Errorf("%w (mkifs binds the boot program to its address; -force-boot overrides)", err)
+		}
+	}
 	if errors.Is(err, qnxifs.ErrNotFound) && strings.Contains(p, ":") {
 		return fmt.Errorf("%w (Git Bash rewrote a leading-slash path? write it without the leading /)", err)
 	}
@@ -509,8 +539,14 @@ func cmdExtract(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 
 // outputFlags are shared by editing commands.
 type outputFlags struct {
-	out      string
-	noBackup bool
+	out       string
+	noBackup  bool
+	forceBoot bool
+}
+
+// registerBoot adds -force-boot to commands that may touch it.
+func (o *outputFlags) registerBoot(fs *flag.FlagSet) {
+	fs.BoolVar(&o.forceBoot, "force-boot", false, "IFS: allow moving, re-binding or removing the boot program and boot script")
 }
 
 func (o *outputFlags) register(fs *flag.FlagSet) {
@@ -570,11 +606,12 @@ type editSession struct {
 	l *loaded
 }
 
-func newEditSession(l *loaded) (*editSession, error) {
+func newEditSession(l *loaded, o *outputFlags) (*editSession, error) {
 	ed, err := qnxifs.NewEditor(l.img)
 	if err != nil {
 		return nil, err
 	}
+	ed.AllowBootEdits(o.forceBoot)
 	return &editSession{ed, l}, nil
 }
 
@@ -608,6 +645,7 @@ func cmdRm(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	fs, err := cmdFlags("rm", args, sel, stderr, func(fs *flag.FlagSet) {
 		fs.BoolVar(&recursive, "r", false, "remove directories and their contents")
 		o.register(fs)
+		o.registerBoot(fs)
 	})
 	if err != nil {
 		return err
@@ -623,7 +661,7 @@ func cmdRm(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if l.efs != nil {
 		return rmEFS(l, image, fs.Args()[1:], recursive, &o, stdout)
 	}
-	ed, err := newEditSession(l)
+	ed, err := newEditSession(l, &o)
 	if err != nil {
 		return err
 	}
@@ -659,6 +697,7 @@ func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	var elf string
 	fs, err := cmdFlags("replace", args, sel, stderr, func(fs *flag.FlagSet) {
 		o.register(fs)
+		o.registerBoot(fs)
 		fs.StringVar(&elf, "elf", "", "IFS only: ELF handling raw|process|auto (default raw)")
 	})
 	if err != nil {
@@ -686,7 +725,7 @@ func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ed, err := newEditSession(l)
+	ed, err := newEditSession(l, &o)
 	if err != nil {
 		return err
 	}
@@ -701,7 +740,7 @@ func cmdReplace(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "replaced %s: moved %#x -> %#x (%d -> %d bytes)\n", path, info.OldOffset, info.NewOffset, info.OldSize, info.NewSize)
 	}
 	if info.BootFile {
-		fmt.Fprintf(stderr, "warning: %s is a boot file; executables run in place (XIP) and may depend on their address\n", path)
+		fmt.Fprintf(stderr, "warning: %s is a boot file; the boot program is bound to its address in the image\n", path)
 	}
 	return ed.finish(image, &o, stdout)
 }
@@ -760,7 +799,7 @@ func cmdMark(args []string, sel *imageFlag, stdout, stderr io.Writer) error {
 	if l.img.Startup == nil {
 		return errors.New("bare imagefs has no startup header, so no image mark")
 	}
-	ed, err := newEditSession(l)
+	ed, err := newEditSession(l, &o)
 	if err != nil {
 		return err
 	}
