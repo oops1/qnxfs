@@ -84,11 +84,12 @@ func (a *App) imageMenuItems() []widget.MenuItem {
 	if why := a.scriptWhyNot(); why != "" {
 		script.Text, script.Disabled = Tf("cmd.scriptOff", why), true
 	}
+	boot := a.bootMenuItem()
 	if d.IsEFS() {
 		return []widget.MenuItem{{Text: T("menu.efsImage"), Disabled: true}, {Separator: true}, mark, compact}
 	}
 	if len(d.Images) == 0 {
-		return []widget.MenuItem{{Text: T("menu.bareImage"), Disabled: true}, {Separator: true}, mark, script, compact}
+		return []widget.MenuItem{{Text: T("menu.bareImage"), Disabled: true}, {Separator: true}, mark, script, boot, compact}
 	}
 	var items []widget.MenuItem
 	for i, l := range d.ImageLabels() {
@@ -97,7 +98,7 @@ func (a *App) imageMenuItems() []widget.MenuItem {
 			Disabled: len(d.Images) == 1, OnClick: func() { a.switchImage(i) },
 		})
 	}
-	return append(items, widget.MenuItem{Separator: true}, mark, script, compact)
+	return append(items, widget.MenuItem{Separator: true}, mark, script, boot, compact)
 }
 
 // switchImage делает активным другой образ файла.

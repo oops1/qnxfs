@@ -424,7 +424,8 @@ func (a *App) entryProperties(n *Node) {
 			add(T("p.detected"), Tf("p.error", err.Error()))
 		}
 		if x == nil {
-			add(T("p.boot"), yesNo(a.doc.IsBootFile(e)))
+			add(T("p.bootProg"), yesNo(a.doc.IsBootFile(e)))
+			a.bootRows(e, sec, add)
 			if err == nil {
 				a.elfRows(e, data, sec, add)
 			}

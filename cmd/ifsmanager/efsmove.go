@@ -242,6 +242,8 @@ func moveErrText(err error, dst string) string {
 func editErrText(err error) string {
 	var ns *IFSNoSpace
 	switch {
+	case errors.Is(err, qnxifs.ErrBootEntry):
+		return bootErrText(T("boot.refusedEdit"), err)
 	case errors.As(err, &ns):
 		return ns.Error()
 	case errors.Is(err, qnxifs.ErrNoSpace):

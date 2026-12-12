@@ -376,6 +376,35 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 				}
 				return nil
 			}},
+			{"8q-ifs-boot-props.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("proc/boot/procnto-smp-instr"); n != nil {
+					a.showDir(n.Parent, n.Path)
+					a.entryProperties(n)
+				}
+				return nil
+			}},
+			{"8r-ifs-boot-replace.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("proc/boot/procnto-smp-instr"); n != nil {
+					a.replaceWith(n, shotBootElsewhere(a, n), "procnto-smp-instr")
+				}
+				return nil
+			}},
+			{"8s-ifs-boot-refused.png", func() error {
+				if a.bootAsk != nil {
+					a.bootAsk.DefaultAction()
+				}
+				return nil
+			}},
+			{"8t-ifs-boot-delete.png", func() error {
+				closeModal()
+				if n := a.doc.Tree.Find("proc/boot"); n != nil {
+					a.showDir(n.Parent, n.Path)
+					a.deleteNode(n)
+				}
+				return nil
+			}},
 		}
 		if len(steps) > 8 {
 			next := steps[8].do
@@ -501,6 +530,17 @@ func RunShots(dir, imagePath string, startImage int, format DocFormat, theme The
 
 // shotDir — proc/boot, иначе каталог с наибольшим числом файлов.
 // shotELFItems — программа, библиотека и чужая программа.
+// shotBootElsewhere — та же программа, привязанная к чужим адресам.
+func shotBootElsewhere(a *App, n *Node) []byte {
+	b, err := a.doc.ReadFile(n)
+	if err != nil {
+		return nil
+	}
+	b = append([]byte{}, b...)
+	bindBoot(b, 0x0200_0000)
+	return b
+}
+
 func shotELFItems() []AddItem {
 	return []AddItem{
 		{Rel: "opt", Kind: efs.KindDir},

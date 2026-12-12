@@ -289,6 +289,10 @@ func firstUnder(dir, p string) string {
 }
 
 func (a *App) showAddErr(err error) {
+	var ae *AddError
+	if errors.As(err, &ae) && a.showBootErr(Tf("add.failedItem", DisplayPath(ae.Item)), err) {
+		return
+	}
 	if !a.isEFS() && errors.Is(err, qnxifs.ErrNoSpace) {
 		text := addErrText(err) + "\n" + T("efs.unchanged")
 		a.setMsg(T("nospace.title"))
