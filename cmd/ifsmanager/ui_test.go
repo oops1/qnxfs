@@ -108,9 +108,15 @@ func TestAppOpenEditSave(t *testing.T) {
 		t.Fatalf("сброс файла не открыл образ: %q", a.doc.Path)
 	}
 	// удаление каталога рекурсивно
+	a.doDelete(a.doc.Tree.Find("etc"), true)
+	if a.doc.Tree.Find("etc/motd") != nil {
+		t.Error("etc не удалён")
+	}
+	// каталог с загрузочной программой не удаляется
 	a.doDelete(a.doc.Tree.Find("proc"), true)
-	if a.doc.Tree.Find("proc/boot") != nil {
-		t.Error("proc не удалён")
+	eng.CloseModal(nil)
+	if a.doc.Tree.Find("proc/boot/procnto-smp-instr") == nil {
+		t.Error("proc удалён вместе с загрузочной программой")
 	}
 	// ошибки показываются окном сообщения
 	a.openPath(filepath.Join(dir, "нет-такого.ifs"))

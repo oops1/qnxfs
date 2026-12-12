@@ -333,6 +333,7 @@ func TestEditorReplaceCases(t *testing.T) {
 	for _, s := range steps {
 		t.Run(fmt.Sprintf("%s-%d", s.path, s.n), func(t *testing.T) {
 			forMatrix(t, func(t *testing.T, c editCase, ed *Editor, m *model, size0 int) {
+				ed.AllowBootEdits(true)
 				if s.prep != "" {
 					mustNil(t, ed.Delete(s.prep))
 					m.drop(s.prep)
@@ -580,6 +581,7 @@ func TestEditorRandomOperations(t *testing.T) {
 
 func randomRun(t *testing.T, c editCase, r *xorshift) {
 	ed := c.fx.editor(t)
+	ed.AllowBootEdits(true) // mechanics; bin/sh is the boot file
 	m := newModel(c.fx, c.ent)
 	size0 := ed.Image().Header.ImageSize
 	for step := 1; step <= 40; step++ {
@@ -647,6 +649,7 @@ func randomRun(t *testing.T, c editCase, r *xorshift) {
 				next, err := NewEditor(c.fx.parse(t, out))
 				mustNil(t, err)
 				ed = next
+				ed.AllowBootEdits(true)
 			}
 		}
 	}

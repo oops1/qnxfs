@@ -90,15 +90,38 @@ func BuildImagefs(entries []DemoEntry, mountpoint string, bootIno, scriptIno uin
 			copy(d[32:], e.Path)
 		}
 		pos += size
+		if e.Ino == bootIno && e.Mode&qnxifs.SIfmt == qnxifs.SIfreg {
+			bindBoot(fs[offsets[i]:offsets[i]+len(e.Data)], demoImagePaddr+demoStartup+uint32(offsets[i]))
+		}
 	}
 	sum := qnxifs.ChecksumRegion(fs[:imageSize-4], qnxifs.LittleEndian)
 	le.PutUint32(fs[imageSize-4:], sum)
 	return fs
 }
 
+// Адрес образа демо: image_paddr и размер startup.
+const (
+	demoImagePaddr = 0x0010_0000
+	demoStartup    = 256
+)
+
+// bindBoot привязывает сегменты ELF32 LE к адресу addr, как mkifs.
+func bindBoot(b []byte, addr uint32) {
+	if len(b) < 52 || string(b[:5]) != "\x7fELF\x01" || b[5] != 1 {
+		return
+	}
+	phoff, n := int(le.Uint32(b[28:])), int(le.Uint16(b[44:]))
+	for i := 0; i < n && phoff+(i+1)*32 <= len(b); i++ {
+		p := b[phoff+i*32:]
+		if le.Uint32(p) == 1 {
+			le.PutUint32(p[12:], addr+le.Uint32(p[4:]))
+		}
+	}
+}
+
 // WrapStartup добавляет startup-заголовок без сжатия.
 func WrapStartup(fs []byte) []byte {
-	const startupSize = 256
+	const startupSize = demoStartup
 	out := make([]byte, startupSize, startupSize+len(fs))
 	copy(out, []byte{0xEB, 0x7E, 0xFF, 0x00})
 	le.PutUint16(out[4:], 1)  // version
@@ -106,7 +129,7 @@ func WrapStartup(fs []byte) []byte {
 	le.PutUint16(out[8:], 64) // header_size
 	le.PutUint16(out[10:], 3) // machine
 	le.PutUint32(out[12:], 0x0010_0100)
-	le.PutUint32(out[20:], 0x0010_0000)
+	le.PutUint32(out[20:], demoImagePaddr)
 	le.PutUint32(out[24:], 0x0010_0000)
 	le.PutUint32(out[28:], 0x0040_0000)
 	le.PutUint32(out[32:], startupSize)
@@ -228,7 +251,7 @@ func DemoEntries() []DemoEntry {
 		{Path: "", Mode: 0o040755, Ino: 1},
 		{Path: "proc", Mode: 0o040755, Ino: 2},
 		{Path: "proc/boot", Mode: 0o040755, Ino: 3},
-		{Path: "proc/boot/procnto-smp-instr", Mode: 0o100755, Ino: 10, Data: demoBinary(9000, 1)},
+		{Path: "proc/boot/procnto-smp-instr", Mode: 0o100755, Ino: 10, Data: demoELF(3, 2, 1)},
 		{Path: "proc/boot/.script", Mode: 0o100644, Ino: 11, Data: script},
 		{Path: "proc/boot/libc.so.6", Mode: 0o100755, Ino: 12, Data: demoBinary(70000, 2)},
 		{Path: "proc/boot/libc.so", Mode: 0o120777, Ino: 13, Target: "libc.so.6"},
@@ -261,7 +284,7 @@ const DemoPadding = 2048
 func DemoEntries2() []DemoEntry {
 	return []DemoEntry{
 		{Path: "", Mode: 0o040755, Ino: 1},
-		{Path: "proc/boot/procnto-instr", Mode: 0o100755, Ino: 10, Data: demoBinary(6000, 7)},
+		{Path: "proc/boot/procnto-instr", Mode: 0o100755, Ino: 10, Data: demoELF(3, 2, 7)},
 		{Path: "proc/boot/.script", Mode: 0o100644, Ino: 11, Data: []byte("[+script] .script = {\n    display_msg Образ восстановления\n}\n")},
 		{Path: "etc/version", Mode: 0o100644, Ino: 12, Data: []byte("recovery 2.1\n")},
 	}

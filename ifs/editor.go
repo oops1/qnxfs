@@ -70,6 +70,8 @@ type Editor struct {
 	batch *batchState
 	group *[]groupRec // MkdirAll undo inside a batch
 
+	allowBoot bool // AllowBootEdits
+
 	view      *Image
 	dirty     bool
 	markDirty bool     // only the startup mark changed
@@ -290,22 +292,27 @@ func (ed *Editor) Delete(path string) error {
 	return ed.remove(map[int]bool{e.DirentOffset: true})
 }
 
-// DeleteTree removes an entry and everything under it.
+// DeleteTree removes an entry and everything under it. A directory
+// implied only by its entries' paths is removed with them.
 func (ed *Editor) DeleteTree(path string) (int, error) {
 	e := ed.lookup(path)
-	if e == nil {
-		return 0, fmt.Errorf("%w: %s", ErrNotFound, path)
-	}
-	if e.Path == "" {
+	p := strings.Trim(path, "/")
+	if p == "" {
 		return 0, errDeleteRoot
 	}
-	set := map[int]bool{e.DirentOffset: true}
-	if e.Kind == KindDir {
+	set := map[int]bool{}
+	if e != nil {
+		set[e.DirentOffset] = true
+	}
+	if e == nil || e.Kind == KindDir {
 		for i := range ed.view.Entries {
-			if isChild(e.Path, ed.view.Entries[i].Path) {
+			if isChild(p, ed.view.Entries[i].Path) {
 				set[ed.view.Entries[i].DirentOffset] = true
 			}
 		}
+	}
+	if len(set) == 0 {
+		return 0, fmt.Errorf("%w: %s", ErrNotFound, path)
 	}
 	if err := ed.remove(set); err != nil {
 		return 0, err
@@ -330,6 +337,9 @@ func (ed *Editor) shared(e *Entry, skip map[int]bool) bool {
 
 // remove drops the dirents at the given offsets.
 func (ed *Editor) remove(set map[int]bool) error {
+	if err := ed.checkBootRemove(set); err != nil {
+		return err
+	}
 	h := ed.view.Header
 	o := ed.endian.order()
 	fs := ed.fs
@@ -376,8 +386,17 @@ func (ed *Editor) remove(set map[int]bool) error {
 // finish writes the image checksum and installs w.
 func (ed *Editor) finish(w *work) error {
 	w.putU32(w.size-4, -w.sum)
+	prev := ed.bootState()
+	pbuf, psize, psum := ed.buf, len(ed.fs), ed.sum
 	if err := ed.install(w.buf, w.size, w.sum); err != nil {
 		return w.fail(err)
+	}
+	if err := ed.checkBootState(prev); err != nil {
+		if w.track {
+			return w.fail(err)
+		}
+		ed.reinstall(pbuf, psize, psum)
+		return err
 	}
 	if ed.group != nil {
 		*ed.group = append(*ed.group, groupRec{w.undo, w.size0, w.sum0})
@@ -471,6 +490,16 @@ func (ed *Editor) replace(path string, content []byte, ep *elfPlan) (ReplaceInfo
 	}
 	if n > math.MaxUint32 || imageSize > math.MaxUint32 {
 		return ReplaceInfo{}, ErrTooLarge
+	}
+	if ed.IsBootEntry(e) {
+		if ep != nil {
+			return ReplaceInfo{}, bootErr(e.Path, "bootstrap executable cannot be ELF-processed")
+		}
+		if !ed.allowBoot {
+			if err := ed.checkBootReplace(e, content, info.InPlace); err != nil {
+				return ReplaceInfo{}, err
+			}
+		}
 	}
 	idx := ed.indexOf(e)
 	ino, mode := e.Ino, e.Mode

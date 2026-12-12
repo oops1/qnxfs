@@ -86,6 +86,8 @@ type App struct {
 	elfLast     []ELFItem        // last ELF reports
 	refPick     *refPick         // open refs dialog, for tests
 	scriptDlg   *scriptView      // open script viewer, for tests
+	bootAsk     *widget.Dialog   // boot replace notice, for tests
+	bootMsg     string           // last boot refusal text
 	viewDecoded *widget.CheckBox // file viewer toggle, for tests
 	refsLast    []qnxifs.PathRef
 	moveOpts    qnxifs.RenameOptions // for the confirmed move
@@ -673,6 +675,9 @@ func (a *App) statusInfo() string {
 	if m := a.markChip(); m != "" {
 		parts = append(parts, m)
 	}
+	if b := a.bootChip(); b != "" {
+		parts = append(parts, b)
+	}
 	if a.doc.ReadOnly != nil {
 		parts = append(parts, T("st.readOnly"))
 	}
@@ -1050,6 +1055,9 @@ func (a *App) refuse(cmd string) bool {
 }
 
 func (a *App) showErr(what string, err error) {
+	if a.showBootErr(what, err) {
+		return
+	}
 	a.log.Error(what, "err", err)
 	a.mb.ShowError(appName, what+"\n"+err.Error())
 }
@@ -1370,6 +1378,9 @@ func (a *App) deleteNode(n *Node) {
 			a.doDelete(n, tree)
 		})
 	}
+	if !a.isEFS() && a.refuseBootDelete(n) {
+		return
+	}
 	warn := a.deleteRefsText(n)
 	switch cnt := n.CountDescendants(); {
 	case !n.IsDir():
@@ -1436,6 +1447,10 @@ func (a *App) replaceFromFile(n *Node, path string) {
 func (a *App) replaceWith(n *Node, data []byte, src string) {
 	if a.isEFS() {
 		a.replaceEFS(n, data, src)
+		return
+	}
+	if n.Entry != nil && a.doc.IsBootFile(n.Entry) {
+		a.confirmBootReplace(n, src, func() { a.replaceIFS(n, data, src, qnxifs.ELFRaw) })
 		return
 	}
 	if !isELF(data) {

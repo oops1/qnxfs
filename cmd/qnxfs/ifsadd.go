@@ -14,12 +14,12 @@ import (
 )
 
 // loadIFS loads IMAGE; ok is false for EFS files.
-func loadIFS(image string, sel *imageFlag) (*editSession, bool, error) {
+func loadIFS(image string, sel *imageFlag, o *outputFlags) (*editSession, bool, error) {
 	l, err := load(image, sel)
 	if err != nil || l.efs != nil {
 		return nil, false, err
 	}
-	ed, err := newEditSession(l)
+	ed, err := newEditSession(l, o)
 	return ed, err == nil, err
 }
 
@@ -159,7 +159,7 @@ func addIFS(ed *editSession, image, dest, local string, recursive bool, a *attrF
 		})
 	})
 	if err != nil {
-		return fmt.Errorf("%w; nothing written", err)
+		return fmt.Errorf("%w; nothing written", pathHint(err, dest))
 	}
 	fmt.Fprintf(stdout, "added %d files and %d directories under /%s, skipped %d", files, dirs, strings.Trim(dest, "/"), skipped)
 	if moved > 0 {
