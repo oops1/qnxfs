@@ -38,6 +38,7 @@ type Document struct {
 	slack        int // кэш Slack(); slackKnown=false — не считан
 	slackBounded bool
 	slackKnown   bool
+	bootEdits    bool // expert override, not saved
 }
 
 // OpenDocument разбирает файл и открывает образ номер idx (с 0).
@@ -70,6 +71,7 @@ func (d *Document) load() error {
 	ed, err := openEditor(d.container, d.offset())
 	if err == nil && ed != nil && ed.Image() != nil {
 		d.ed = ed
+		ed.AllowBootEdits(d.bootEdits)
 		d.img = ed.Image()
 	} else {
 		var img *qnxifs.Image
@@ -215,30 +217,7 @@ func (d *Document) DeleteTree(n *Node) (int, error) {
 		return 0, err
 	}
 	defer d.refresh()
-	return d.deleteSub(ed, n)
-}
-
-// deleteSub: у достроенного каталога удаляем детей.
-func (d *Document) deleteSub(ed *qnxifs.Editor, n *Node) (int, error) {
-	if !n.Synthetic() {
-		return ed.DeleteTree(n.Entry.Path)
-	}
-	total := 0
-	for _, c := range n.Children {
-		var k int
-		var err error
-		if c.IsDir() {
-			k, err = d.deleteSub(ed, c)
-		} else {
-			err = ed.Delete(c.Entry.Path)
-			k = 1
-		}
-		if err != nil {
-			return total, err
-		}
-		total += k
-	}
-	return total, nil
+	return ed.DeleteTree(n.Path) // one batch, also without own dirent
 }
 
 // Replace заменяет содержимое файла.
@@ -275,6 +254,9 @@ func (d *Document) Bytes() ([]byte, error) {
 func (d *Document) IsBootFile(e *qnxifs.Entry) bool {
 	if e == nil || d.img == nil {
 		return false
+	}
+	if e.Kind == qnxifs.KindFile && e.Ino&qnxifs.InoBootstrap != 0 {
+		return true
 	}
 	for _, ino := range d.img.Header.BootIno {
 		if ino != 0 && ino&0x0fffffff == e.Ino&0x0fffffff {

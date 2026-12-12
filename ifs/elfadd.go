@@ -17,6 +17,15 @@ type ReplaceOptions struct {
 // place only if the old offset has it) and its inode flags and
 // mode get the mkifs bits. ELFRaw behaves exactly like Replace.
 func (ed *Editor) ReplaceWith(path string, content []byte, o ReplaceOptions) (ReplaceInfo, error) {
+	if e := ed.lookup(path); e != nil && ed.IsBootEntry(e) && o.ELF != ELFRaw {
+		r := ELFReport{Reason: "bootstrap executable"}
+		if o.ELF == ELFProcess {
+			return ReplaceInfo{ELF: r}, bootErr(e.Path, "bootstrap executable cannot be ELF-processed")
+		}
+		info, err := ed.replace(path, content, nil)
+		info.ELF = r
+		return info, err
+	}
 	ep, r, err := ed.elfPlanFor(content, o.ELF, o.ELFData)
 	if err != nil {
 		return ReplaceInfo{ELF: r}, err
